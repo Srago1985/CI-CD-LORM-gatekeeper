@@ -38,6 +38,7 @@ class WorkflowGitHub(ControlledGitHub):
     def __init__(self):
         super().__init__()
         self.dispatches = 0
+        self.polls = 0
         self.outcome = "success"
 
     def verify_immutable_workflow_release(self, tag, workflow_sha):
@@ -57,12 +58,23 @@ class WorkflowGitHub(ControlledGitHub):
         return 123
 
     def workflow_run(self, run_id):
+        # Как реальный GitHub: сразу после dispatch run стоит в очереди, а
+        # display_title ещё не вычислен из run-name и равен имени workflow.
+        self.polls += 1
+        completed = self.polls > 1
+        if not completed:
+            title = "Training deployment simulation"
+        elif self.outcome == "wrong_title":
+            title = f"Training operation 0 commit {self.commit_sha}"
+        else:
+            title = f"Training operation {self.operation_id} commit {self.commit_sha}"
         return {
             "id": run_id, "event": "workflow_dispatch", "path": ".github/workflows/training-deploy.yml",
             "head_sha": "d" * 40 if self.outcome == "wrong_sha" else "c" * 40,
-            "run_attempt": 1, "display_title": f"Training operation {self.operation_id} commit {self.commit_sha}",
+            "run_attempt": 1, "display_title": title,
             "repository": {"full_name": "example/training"}, "head_repository": {"full_name": "example/training"},
-            "status": "completed", "conclusion": "failure" if self.outcome == "failed" else "success",
+            "status": "completed" if completed else "queued",
+            "conclusion": ("failure" if self.outcome == "failed" else "success") if completed else None,
         }
 
     def verify_workflow_artifact(self, run_id, operation_id, commit_sha):
@@ -309,7 +321,7 @@ def test_workflow_dispatch_requires_baseline(settings):
 
 @pytest.mark.parametrize(("outcome", "state"), [
     ("unknown", "dispatch_unknown"), ("failed", "failed"),
-    ("wrong_sha", "unverifiable"), ("bad_artifact", "unverifiable"),
+    ("wrong_sha", "unverifiable"), ("wrong_title", "unverifiable"), ("bad_artifact", "unverifiable"),
 ])
 def test_workflow_failure_never_changes_local_state(workflow_setup, outcome, state):
     client, settings, github, headers = workflow_setup

@@ -228,9 +228,15 @@ class GitHubClient:
             ):
                 raise GitHubUnavailable("Workflow artifact download location is not trusted")
             data = bytearray()
-            with self._http.stream(
-                "GET", location, headers={"Authorization": "", "Accept-Encoding": "identity"}, follow_redirects=False,
-            ) as download:
+            # The signed blob URL must not receive the GitHub token, and the
+            # Authorization header must be absent entirely: Azure rejects an
+            # empty header value with HTTP 400.
+            request = self._http.build_request(
+                "GET", location, headers={"Accept-Encoding": "identity"},
+            )
+            request.headers.pop("Authorization", None)
+            download = self._http.send(request, stream=True, follow_redirects=False)
+            try:
                 download.raise_for_status()
                 if download.headers.get("content-encoding", "identity").lower() != "identity":
                     raise GitHubUnavailable("Workflow artifact encoding is invalid")
@@ -238,6 +244,8 @@ class GitHubClient:
                     data.extend(chunk)
                     if len(data) > 1_048_576:
                         raise GitHubUnavailable("Workflow result artifact is too large")
+            finally:
+                download.close()
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 entries = archive.infolist()
                 if (

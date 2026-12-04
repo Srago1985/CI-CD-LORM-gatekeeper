@@ -188,7 +188,8 @@ def test_workflow_artifact_is_bounded_and_matches_operation(scenario):
     if scenario == "valid":
         github.verify_workflow_artifact(123, 42, SHA)
         assert seen[-1].url.host == "training.blob.core.windows.net"
-        assert seen[-1].headers.get("authorization") != "Bearer token"
+        # Azure rejects an empty Authorization header: it must be absent.
+        assert "authorization" not in seen[-1].headers
     else:
         with pytest.raises(GitHubUnavailable):
             github.verify_workflow_artifact(123, 42, SHA)

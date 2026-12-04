@@ -20,9 +20,15 @@ def _validate_workflow_run(
         or run.get("path") != ".github/workflows/training-deploy.yml"
         or run.get("head_sha") != settings.workflow_sha
         or type(run.get("run_attempt")) is not int or run.get("run_attempt") != 1
-        or run.get("display_title") != f"Training operation {operation_id} commit {commit_sha}"
         or not isinstance(repository, dict) or repository.get("full_name") != settings.repository
         or not isinstance(head_repository, dict) or head_repository.get("full_name") != settings.repository
+    ):
+        raise GitHubUnavailable("Workflow run does not match the approved training context")
+    # GitHub вычисляет run-name асинхронно: пока run в очереди, display_title
+    # может оставаться именем workflow по умолчанию. Привязка к операции
+    # гарантируется финальной проверкой завершённого run и артефактом.
+    if run.get("status") == "completed" and run.get("display_title") != (
+        f"Training operation {operation_id} commit {commit_sha}"
     ):
         raise GitHubUnavailable("Workflow run does not match the approved training context")
 
