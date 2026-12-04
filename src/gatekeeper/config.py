@@ -21,6 +21,7 @@ class Settings:
     llm_timeout: float = 30.0
     workflow_ref: str | None = None
     workflow_sha: str | None = None
+    workflow_dispatch_enabled: bool = False
     initial_sha: str | None = None
     promotion_min_count: int | None = None
     promotion_min_period_seconds: int | None = None
@@ -52,6 +53,13 @@ class Settings:
             raise ValueError("GK_WORKFLOW_REF is invalid")
         if self.workflow_sha is not None and not re.fullmatch(r"[0-9a-f]{40}", self.workflow_sha):
             raise ValueError("GK_WORKFLOW_SHA must be a full lowercase commit SHA")
+        if self.workflow_dispatch_enabled:
+            if (
+                self.workflow_ref is None or self.workflow_sha is None
+                or not re.fullmatch(r"refs/tags/[A-Za-z0-9][A-Za-z0-9._-]*", self.workflow_ref)
+                or self.workflow_ref.endswith((".", ".lock"))
+            ):
+                raise ValueError("Enabled workflow dispatch requires a qualified tag and trusted workflow SHA")
         if self.initial_sha is not None and not re.fullmatch(r"[0-9a-f]{40}", self.initial_sha):
             raise ValueError("GK_INITIAL_SHA must be a full lowercase commit SHA")
         if (self.promotion_min_count is None) != (self.promotion_min_period_seconds is None):
@@ -94,6 +102,9 @@ class Settings:
             raise ValueError("GK_REQUIRED_CHECKS must be a JSON array") from exc
         if not isinstance(checks, list):
             raise ValueError("GK_REQUIRED_CHECKS must be a JSON array")
+        workflow_dispatch_enabled = os.environ.get("GK_WORKFLOW_DISPATCH_ENABLED", "false").lower()
+        if workflow_dispatch_enabled not in {"true", "false"}:
+            raise ValueError("GK_WORKFLOW_DISPATCH_ENABLED must be true or false")
         return cls(
             database=Path(required("GK_DATABASE")),
             repository=required("GK_REPOSITORY"),
@@ -108,6 +119,7 @@ class Settings:
             llm_timeout=float(os.environ.get("GK_LLM_TIMEOUT", "30")),
             workflow_ref=os.environ.get("GK_WORKFLOW_REF") or None,
             workflow_sha=os.environ.get("GK_WORKFLOW_SHA") or None,
+            workflow_dispatch_enabled=workflow_dispatch_enabled == "true",
             initial_sha=os.environ.get("GK_INITIAL_SHA") or None,
             promotion_min_count=int(os.environ["GK_PROMOTION_MIN_COUNT"]) if os.environ.get("GK_PROMOTION_MIN_COUNT") else None,
             promotion_min_period_seconds=int(os.environ["GK_PROMOTION_MIN_PERIOD_SECONDS"]) if os.environ.get("GK_PROMOTION_MIN_PERIOD_SECONDS") else None,

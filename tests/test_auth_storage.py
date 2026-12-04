@@ -159,3 +159,20 @@ def test_configuration_rejects_missing_or_ambiguous_checks(monkeypatch, tmp_path
 def test_configuration_rejects_invalid_llm_timeout(settings, timeout):
     with pytest.raises(ValueError, match="GK_LLM_TIMEOUT"):
         replace(settings, llm_timeout=timeout)
+
+
+def test_workflow_dispatch_requires_explicit_qualified_tag_and_sha(settings):
+    with pytest.raises(ValueError, match="qualified tag"):
+        replace(settings, workflow_dispatch_enabled=True)
+    with pytest.raises(ValueError, match="qualified tag"):
+        replace(settings, workflow_dispatch_enabled=True, workflow_ref="branch", workflow_sha="a" * 40)
+    configured = replace(
+        settings, workflow_dispatch_enabled=True, workflow_ref="refs/tags/training-v1", workflow_sha="a" * 40,
+    )
+    assert configured.workflow_dispatch_enabled
+
+
+@pytest.mark.parametrize("ref", ["refs/tags/", "refs/tags/training.lock", "refs/tags/training."])
+def test_workflow_dispatch_rejects_invalid_release_tags(settings, ref):
+    with pytest.raises(ValueError, match="qualified tag"):
+        replace(settings, workflow_dispatch_enabled=True, workflow_ref=ref, workflow_sha="a" * 40)

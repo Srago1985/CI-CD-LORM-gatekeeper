@@ -568,7 +568,7 @@ class Storage:
     def get_approval_context(self, approval_id: int) -> dict | None:
         with self.connect() as db:
             row = db.execute(
-                "SELECT commit_sha, environment FROM approvals WHERE id = ?", (approval_id,)
+                "SELECT commit_sha, environment, action FROM approvals WHERE id = ?", (approval_id,)
             ).fetchone()
             return dict(row) if row else None
 
@@ -708,6 +708,15 @@ class Storage:
             expected_state="reserved", local=True,
         )
 
+    def apply_workflow_sandbox(
+        self, execution_id: int, actor: str, session_hash: str,
+        snapshot: "Snapshot", expected_revision: int,
+    ) -> None:
+        self._apply_sandbox(
+            execution_id, actor, session_hash, snapshot, expected_revision,
+            expected_state="verifying", local=True,
+        )
+
     def _apply_sandbox(
         self, execution_id: int, actor: str, session_hash: str,
         snapshot: "Snapshot", expected_revision: int, *, expected_state: str, local: bool,
@@ -724,8 +733,12 @@ class Storage:
                     raise RuntimeError("Authorized execution is missing")
                 if execution["action"] != "deploy" and not (local and execution["action"] == "rollback"):
                     denial = "Only a deployment can update the sandbox"
-                elif local and execution["github_run_id"] is not None:
+                elif expected_state == "verifying" and execution["action"] != "deploy":
+                    denial = "Workflow-backed execution supports deployment only"
+                elif local and expected_state == "reserved" and execution["github_run_id"] is not None:
                     denial = "Local deployment cannot have a GitHub run"
+                elif local and expected_state == "verifying" and execution["github_run_id"] is None:
+                    denial = "Workflow-backed deployment requires a recorded GitHub run"
                 elif not local and execution["github_run_id"] is None:
                     denial = "Deployment requires a recorded GitHub run"
             if denial is None and execution is not None and execution["action"] == "rollback":
@@ -816,7 +829,7 @@ class Storage:
             )
             if (
                 execution is None or execution["state"] != "sandbox_applied"
-                or execution["action"] not in {"deploy", "rollback"} or execution["github_run_id"] is not None
+                or execution["action"] not in {"deploy", "rollback"}
             ):
                 raise DecisionConflict("Execution is not an applied local deployment")
             sandbox = db.execute(
@@ -875,6 +888,34 @@ class Storage:
                 ("system", str(execution["recommendation_id"]), "dispatch_accepted",
                  json.dumps({"execution_id": execution_id, "github_run_id": run_id}), "running"),
             )
+
+    def mark_workflow_verified(
+        self, execution_id: int, actor: str, session_hash: str, snapshot: "Snapshot"
+    ) -> None:
+        with self.connect() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            execution, denial = self._check_execution_authorization(
+                db, execution_id, actor, session_hash, snapshot, "running"
+            )
+            if denial is None and (
+                execution is None or execution["github_run_id"] is None or execution["action"] != "deploy"
+            ):
+                denial = "Workflow run is missing"
+            if denial is not None:
+                db.execute(
+                    "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                    (actor, f"execution:{execution_id}", "workflow_verification_denied", "{}", denial),
+                )
+            elif execution is not None:
+                db.execute("UPDATE executions SET state = 'verifying' WHERE id = ?", (execution_id,))
+                db.execute(
+                    "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                    ("system", str(execution["recommendation_id"]), "workflow_verified",
+                     json.dumps({"execution_id": execution_id, "github_run_id": execution["github_run_id"]}),
+                     "verified"),
+                )
+        if denial is not None:
+            raise AuthorizationDenied(denial)
 
     def record_incident(self, execution_id: int, outcome: str, reason: str) -> None:
         if outcome not in {"failed", "unverifiable", "incident", "dispatch_unknown"}:

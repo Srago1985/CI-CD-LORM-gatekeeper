@@ -1,11 +1,14 @@
 import base64
 import binascii
 import hashlib
+import io
 import json
 import re
+import zipfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -54,6 +57,15 @@ class Snapshot:
 
 class GitHubObserver(Protocol):
     def observe(self, commit_sha: str, required_checks: tuple[dict[str, Any], ...]) -> Snapshot: ...
+
+
+@runtime_checkable
+class GitHubWorkflowObserver(GitHubObserver, Protocol):
+    def verify_immutable_workflow_release(self, tag: str, workflow_sha: str) -> None: ...
+    def verify_training_workflow(self, workflow: str, workflow_sha: str) -> None: ...
+    def dispatch(self, workflow: str, ref: str, commit_sha: str, operation_id: int) -> int: ...
+    def workflow_run(self, run_id: int) -> dict: ...
+    def verify_workflow_artifact(self, run_id: int, operation_id: int, commit_sha: str) -> None: ...
 
 
 class GitHubClient:
@@ -174,9 +186,72 @@ class GitHubClient:
             body = response.json()
         except (httpx.HTTPError, ValueError) as exc:
             raise GitHubUnavailable("GitHub workflow result is unavailable") from exc
-        if not isinstance(body, dict) or body.get("id") != run_id or not isinstance(body.get("status"), str):
+        if (
+            not isinstance(body, dict) or type(body.get("id")) is not int or body.get("id") != run_id
+            or not isinstance(body.get("status"), str)
+        ):
             raise GitHubUnavailable("GitHub workflow run identity is invalid")
         return body
+
+    def verify_workflow_artifact(self, run_id: int, operation_id: int, commit_sha: str) -> None:
+        if (
+            type(run_id) is not int or run_id <= 0 or type(operation_id) is not int or operation_id <= 0
+            or not re.fullmatch(r"[0-9a-f]{40}", commit_sha)
+        ):
+            raise ValueError("Invalid workflow artifact context")
+        artifacts = self._pages(f"actions/runs/{run_id}/artifacts", "artifacts")
+        if len(artifacts) != 1:
+            raise GitHubUnavailable("Workflow result artifact is missing or ambiguous")
+        artifact = artifacts[0]
+        if (
+            artifact.get("name") != "gatekeeper-result" or artifact.get("expired") is not False
+            or type(artifact.get("size_in_bytes")) is not int
+            or not 0 < artifact["size_in_bytes"] <= 1_048_576
+        ):
+            raise GitHubUnavailable("Workflow result artifact metadata is invalid")
+        try:
+            response = self._http.get(
+                f"https://api.github.com/repos/{self.repository}/actions/artifacts/{artifact['id']}/zip",
+                headers=self._headers(), follow_redirects=False,
+            )
+            if response.status_code != 302:
+                raise GitHubUnavailable("Workflow artifact download was not redirected")
+            location = response.headers.get("location")
+            if not location:
+                raise GitHubUnavailable("Workflow artifact download location is missing")
+            url = urlsplit(location)
+            host = (url.hostname or "").lower()
+            if (
+                url.scheme != "https" or url.username is not None or url.password is not None
+                or url.port not in (None, 443)
+                or not (host.endswith(".blob.core.windows.net") or host.endswith(".actions.githubusercontent.com"))
+            ):
+                raise GitHubUnavailable("Workflow artifact download location is not trusted")
+            data = bytearray()
+            with self._http.stream(
+                "GET", location, headers={"Authorization": "", "Accept-Encoding": "identity"}, follow_redirects=False,
+            ) as download:
+                download.raise_for_status()
+                if download.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise GitHubUnavailable("Workflow artifact encoding is invalid")
+                for chunk in download.iter_raw():
+                    data.extend(chunk)
+                    if len(data) > 1_048_576:
+                        raise GitHubUnavailable("Workflow result artifact is too large")
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                entries = archive.infolist()
+                if (
+                    len(entries) != 1 or entries[0].filename != "gatekeeper-result.json"
+                    or entries[0].is_dir() or entries[0].file_size > 4096
+                    or entries[0].flag_bits & 1
+                    or entries[0].compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+                ):
+                    raise GitHubUnavailable("Workflow result artifact contents are invalid")
+                result = json.loads(archive.read(entries[0]))
+        except (httpx.HTTPError, ValueError, zipfile.BadZipFile, OSError, UnicodeError) as exc:
+            raise GitHubUnavailable("Workflow result artifact is unavailable or invalid") from exc
+        if result != {"operation_id": str(operation_id), "commit_sha": commit_sha}:
+            raise GitHubUnavailable("Workflow result artifact does not match the operation")
 
     def _pages(self, path: str, key: str | None = None, params: dict | None = None) -> list[dict]:
         items: list[dict] = []

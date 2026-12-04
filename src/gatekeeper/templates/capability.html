@@ -3,7 +3,9 @@
 <head><meta charset="utf-8"><title>Возможности Gatekeeper</title></head>
 <body>
   <h1>Уровни возможностей</h1>
-  <p>Исполнение изменяет только локальный симулятор; GitHub workflow не запускается.</p>
+  <p>Исполнение изменяет только локальный симулятор.
+    {% if workflow_dispatch_enabled %}Учебный GitHub workflow может запускаться при отдельном выборе и подтверждении риска.
+    {% else %}GitHub workflow не запускается.{% endif %}</p>
   <ul id="levels"></ul>
   <p id="thresholds"></p>
   <p><a href="/audit/view">Изучить журнал рекомендаций и инцидентов</a></p>

@@ -16,8 +16,10 @@ from gatekeeper.auth import SESSION_SECONDS, current_operator, login, require_cs
 from gatekeeper.analysis import LocalExplainer, explain_locally, recommend
 from gatekeeper.authorization import AuthorizationDenied
 from gatekeeper.config import Settings
-from gatekeeper.execution import execute_local
-from gatekeeper.github_client import GitHubClient, GitHubObserver, GitHubUnavailable, Observation, Snapshot
+from gatekeeper.execution import execute_local, execute_workflow
+from gatekeeper.github_client import (
+    GitHubClient, GitHubObserver, GitHubUnavailable, GitHubWorkflowObserver, Observation, Snapshot,
+)
 from gatekeeper.storage import DecisionConflict, Storage
 
 
@@ -50,6 +52,8 @@ class ExecutionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     approval_id: int = Field(gt=0)
+    mode: Literal["local", "github_workflow"] = "local"
+    workflow_ref_risk_acknowledged: Literal[True] | None = None
 
 
 class BaselineRequest(BaseModel):
@@ -219,7 +223,8 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
         if result is None:
             raise HTTPException(status_code=404, detail="Recommendation not found")
         return templates.TemplateResponse(
-            request=request, name="recommendation.html", context={"analysis": result}
+            request=request, name="recommendation.html",
+            context={"analysis": result, "workflow_dispatch_enabled": request.app.state.settings.workflow_dispatch_enabled},
         )
 
     @app.post("/recommendations/{recommendation_id}/decision")
@@ -251,6 +256,17 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
         operator = current_operator(request)
         require_csrf(request, operator)
         try:
+            if payload.mode == "github_workflow":
+                if payload.workflow_ref_risk_acknowledged is not True:
+                    raise HTTPException(status_code=400, detail="Workflow ref risk must be acknowledged")
+                if not request.app.state.settings.workflow_dispatch_enabled:
+                    raise HTTPException(status_code=409, detail="GitHub workflow dispatch is not enabled")
+                if not isinstance(request.app.state.github, GitHubWorkflowObserver):
+                    raise HTTPException(status_code=503, detail="GitHub workflow client is unavailable")
+                return execute_workflow(
+                    request.app.state.storage, request.app.state.github, request.app.state.settings,
+                    payload.approval_id, operator["name"], token_hash(request.cookies["gatekeeper_session"]),
+                )
             return execute_local(
                 request.app.state.storage, request.app.state.github, request.app.state.settings,
                 payload.approval_id, operator["name"], token_hash(request.cookies["gatekeeper_session"]),
@@ -320,7 +336,10 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
     @app.get("/capabilities/view")
     def capabilities_view(request: Request):
         current_operator(request)
-        return templates.TemplateResponse(request=request, name="capability.html", context={})
+        return templates.TemplateResponse(
+            request=request, name="capability.html",
+            context={"workflow_dispatch_enabled": request.app.state.settings.workflow_dispatch_enabled},
+        )
 
     @app.post("/capabilities/{action}/promotion")
     def promote(action: Literal["deploy", "rollback"], payload: PromotionRequest, request: Request):

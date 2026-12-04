@@ -1,7 +1,58 @@
+import time
+
 from gatekeeper.authorization import AuthorizationDenied
 from gatekeeper.config import Settings
-from gatekeeper.github_client import GitHubObserver, GitHubUnavailable
+from gatekeeper.github_client import DispatchUnknown, GitHubObserver, GitHubUnavailable, GitHubWorkflowObserver
 from gatekeeper.storage import Storage
+
+
+class WorkflowFailed(RuntimeError):
+    pass
+
+
+def _validate_workflow_run(
+    run: dict, run_id: int, operation_id: int, commit_sha: str, settings: Settings,
+) -> None:
+    repository = run.get("repository")
+    head_repository = run.get("head_repository")
+    if (
+        type(run.get("id")) is not int or run.get("id") != run_id or run.get("event") != "workflow_dispatch"
+        or run.get("path") != ".github/workflows/training-deploy.yml"
+        or run.get("head_sha") != settings.workflow_sha
+        or type(run.get("run_attempt")) is not int or run.get("run_attempt") != 1
+        or run.get("display_title") != f"Training operation {operation_id} commit {commit_sha}"
+        or not isinstance(repository, dict) or repository.get("full_name") != settings.repository
+        or not isinstance(head_repository, dict) or head_repository.get("full_name") != settings.repository
+    ):
+        raise GitHubUnavailable("Workflow run does not match the approved training context")
+
+
+def _wait_for_workflow(
+    github: GitHubWorkflowObserver, settings: Settings, run_id: int, operation_id: int, commit_sha: str,
+) -> None:
+    deadline = time.monotonic() + settings.workflow_timeout
+    while True:
+        run = github.workflow_run(run_id)
+        _validate_workflow_run(run, run_id, operation_id, commit_sha, settings)
+        if run.get("status") == "completed":
+            if run.get("conclusion") != "success":
+                raise WorkflowFailed("Training workflow did not succeed")
+            break
+        if run.get("status") not in {"queued", "in_progress", "requested", "waiting", "pending"}:
+            raise GitHubUnavailable("Workflow status is invalid")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise GitHubUnavailable("Workflow result timed out")
+        time.sleep(min(2, remaining))
+    github.verify_workflow_artifact(run_id, operation_id, commit_sha)
+    if time.monotonic() > deadline:
+        raise GitHubUnavailable("Workflow verification timed out")
+    final = github.workflow_run(run_id)
+    _validate_workflow_run(final, run_id, operation_id, commit_sha, settings)
+    if final.get("status") != "completed" or final.get("conclusion") != "success":
+        raise GitHubUnavailable("Workflow result changed during verification")
+    if time.monotonic() > deadline:
+        raise GitHubUnavailable("Workflow verification timed out")
 
 
 def execute_local(
@@ -31,4 +82,59 @@ def execute_local(
     execution = storage.get_execution(execution_id)
     if execution is None:
         raise RuntimeError("Execution disappeared after local processing")
+    return execution
+
+
+def execute_workflow(
+    storage: Storage, github: GitHubWorkflowObserver, settings: Settings,
+    approval_id: int, actor: str, session_hash: str,
+) -> dict:
+    approval = storage.get_approval_context(approval_id)
+    if approval is None:
+        raise AuthorizationDenied("Approval not found")
+    if approval["action"] != "deploy":
+        raise AuthorizationDenied("GitHub workflow mode is available only for deployment")
+    if not settings.workflow_dispatch_enabled or settings.workflow_ref is None or settings.workflow_sha is None:
+        raise AuthorizationDenied("GitHub workflow dispatch is not enabled")
+    github.verify_immutable_workflow_release(settings.workflow_ref.removeprefix("refs/tags/"), settings.workflow_sha)
+    github.verify_training_workflow("training-deploy.yml", settings.workflow_sha)
+    snapshot = github.observe(approval["commit_sha"], settings.required_checks)
+    execution_id = storage.reserve_execution(approval_id, actor, session_hash, snapshot, require_baseline=True)
+    try:
+        snapshot = github.observe(approval["commit_sha"], settings.required_checks)
+        storage.begin_dispatch(execution_id, actor, session_hash, snapshot)
+    except GitHubUnavailable:
+        storage.block_reserved_execution(execution_id, "CI data unavailable before workflow dispatch")
+    except AuthorizationDenied as exc:
+        storage.block_reserved_execution(execution_id, str(exc))
+    else:
+        try:
+            run_id = github.dispatch("training-deploy.yml", settings.workflow_ref, approval["commit_sha"], execution_id)
+        except DispatchUnknown:
+            storage.record_incident(execution_id, "dispatch_unknown", "Workflow dispatch result is unknown")
+        else:
+            storage.record_dispatch_run(execution_id, run_id)
+            try:
+                _wait_for_workflow(github, settings, run_id, execution_id, approval["commit_sha"])
+                snapshot = github.observe(approval["commit_sha"], settings.required_checks)
+                storage.mark_workflow_verified(execution_id, actor, session_hash, snapshot)
+                revision = storage.get_sandbox_revision(approval["environment"])
+                snapshot = github.observe(approval["commit_sha"], settings.required_checks)
+                storage.apply_workflow_sandbox(execution_id, actor, session_hash, snapshot, revision)
+            except WorkflowFailed as exc:
+                storage.record_incident(execution_id, "failed", str(exc))
+            except GitHubUnavailable as exc:
+                storage.record_incident(execution_id, "unverifiable", str(exc))
+            except (AuthorizationDenied, LookupError) as exc:
+                storage.record_incident(execution_id, "incident", str(exc))
+            else:
+                try:
+                    snapshot = github.observe(approval["commit_sha"], settings.required_checks)
+                except GitHubUnavailable:
+                    storage.record_incident(execution_id, "unverifiable", "CI data unavailable after local action")
+                else:
+                    storage.verify_local_sandbox(execution_id, actor, session_hash, snapshot, revision + 1)
+    execution = storage.get_execution(execution_id)
+    if execution is None:
+        raise RuntimeError("Execution disappeared after workflow processing")
     return execution

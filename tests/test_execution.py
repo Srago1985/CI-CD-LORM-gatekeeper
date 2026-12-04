@@ -1,5 +1,8 @@
 import base64
+import io
+import json
 import sqlite3
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -151,6 +154,46 @@ def test_run_tracking_rejects_mismatched_identity():
     )
     with pytest.raises(GitHubUnavailable, match="identity"):
         client.workflow_run(123)
+
+
+@pytest.mark.parametrize("scenario", [
+    "valid", "wrong_result", "bad_archive", "untrusted_redirect", "oversize_download", "http_encoding",
+])
+def test_workflow_artifact_is_bounded_and_matches_operation(scenario):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(
+            "unexpected.json" if scenario == "bad_archive" else "gatekeeper-result.json",
+            json.dumps({"operation_id": "43" if scenario == "wrong_result" else "42", "commit_sha": SHA}),
+        )
+    seen = []
+
+    def handle(request):
+        seen.append(request)
+        if request.url.path.endswith("/runs/123/artifacts"):
+            return httpx.Response(200, json={
+                "total_count": 1,
+                "artifacts": [{"id": 9, "name": "gatekeeper-result", "expired": False, "size_in_bytes": 100}],
+            })
+        if request.url.path.endswith("/artifacts/9/zip"):
+            host = "attacker.example" if scenario == "untrusted_redirect" else "training.blob.core.windows.net"
+            return httpx.Response(302, headers={"Location": f"https://{host}/artifact"})
+        body = b"x" * 1_048_577 if scenario == "oversize_download" else buffer.getvalue()
+        headers = {"Content-Encoding": "gzip"} if scenario == "http_encoding" else {}
+        return httpx.Response(200, headers=headers, stream=httpx.ByteStream(body))
+
+    github = GitHubClient(
+        "example/training", "training", "token", http=httpx.Client(transport=httpx.MockTransport(handle))
+    )
+    if scenario == "valid":
+        github.verify_workflow_artifact(123, 42, SHA)
+        assert seen[-1].url.host == "training.blob.core.windows.net"
+        assert seen[-1].headers.get("authorization") != "Bearer token"
+    else:
+        with pytest.raises(GitHubUnavailable):
+            github.verify_workflow_artifact(123, 42, SHA)
+        if scenario == "untrusted_redirect":
+            assert len(seen) == 2
 
 
 def test_training_workflow_bytes_must_match_pinned_local_definition():
