@@ -1,0 +1,10 @@
+name: Ref identity test
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm test workflow
+        run: printf 'Synthetic workflow ref identity test\n'
