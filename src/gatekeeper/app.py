@@ -1,0 +1,254 @@
+import ipaddress
+import sqlite3
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from gatekeeper.auth import SESSION_SECONDS, current_operator, login, require_csrf, token_hash
+from gatekeeper.analysis import LocalExplainer, explain_locally, recommend
+from gatekeeper.config import Settings
+from gatekeeper.github_client import GitHubClient, GitHubObserver, GitHubUnavailable, Observation, Snapshot
+from gatekeeper.storage import DecisionConflict, Storage
+
+
+class LoginRequest(BaseModel):
+    name: str
+    password: str
+
+
+class AnalysisRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    commit_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    environment: str
+    action: Literal["deploy", "rollback"] = "deploy"
+    explanation_mode: Literal["deterministic", "local_llm"] = "deterministic"
+
+
+class DecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["approved", "rejected"]
+    action: Literal["deploy", "rollback"]
+    commit_sha: str = Field(pattern=r"^[0-9a-f]{40}$", min_length=40, max_length=40)
+    environment: str
+    snapshot_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
+    acknowledged: Literal[True]
+
+
+class ExecutionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    approval_id: int = Field(gt=0)
+
+
+class ResolveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1, max_length=500)
+    acknowledged: Literal[True]
+
+
+def create_app(settings: Settings | None = None, *, github: GitHubObserver | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.settings = settings if settings is not None else Settings.from_env()
+        app.state.storage = Storage(app.state.settings.database)
+        app.state.storage.initialize(app.state.settings)
+        owned_github = None
+        if github is None:
+            owned_github = GitHubClient(
+                app.state.settings.repository, app.state.settings.environment,
+                app.state.settings.github_token, timeout=app.state.settings.github_timeout,
+            )
+        app.state.github = github if github is not None else owned_github
+        owned_llm = (
+            LocalExplainer(app.state.settings.llm_model, port=app.state.settings.llm_port)
+            if app.state.settings.llm_model else None
+        )
+        app.state.llm = owned_llm
+        try:
+            yield
+        finally:
+            if owned_github is not None:
+                owned_github.close()
+            if owned_llm is not None:
+                owned_llm.close()
+
+    app = FastAPI(title="Training Release Gatekeeper", lifespan=lifespan)
+    templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"])
+
+    @app.middleware("http")
+    async def local_requests_only(request: Request, call_next):
+        try:
+            is_local = request.client is not None and ipaddress.ip_address(request.client.host).is_loopback
+        except ValueError:
+            is_local = False
+        if not is_local:
+            return JSONResponse(status_code=403, content={"detail": "Loopback access only"})
+        origin = request.headers.get("origin")
+        if origin:
+            parsed = urlsplit(origin)
+            if parsed.scheme != request.url.scheme or parsed.netloc != request.url.netloc:
+                return JSONResponse(status_code=403, content={"detail": "Cross-origin request rejected"})
+        return await call_next(request)
+
+    @app.exception_handler(sqlite3.Error)
+    async def storage_error(request: Request, exc: sqlite3.Error):
+        return JSONResponse(status_code=503, content={"detail": "Storage or audit unavailable"})
+
+    @app.get("/")
+    def home(request: Request):
+        return templates.TemplateResponse(
+            request=request, name="index.html",
+            context={
+                "repository": request.app.state.settings.repository,
+                "environment": request.app.state.settings.environment,
+            },
+        )
+
+    @app.post("/session")
+    def create_session(credentials: LoginRequest, request: Request, response: Response):
+        result = login(request.app.state.storage, credentials.name, credentials.password)
+        if result is None:
+            raise HTTPException(status_code=401, detail="Invalid credentials or inactive operator")
+        session, csrf = result
+        response.set_cookie(
+            "gatekeeper_session", session, httponly=True, samesite="strict",
+            secure=request.url.scheme == "https", max_age=SESSION_SECONDS,
+        )
+        return {"name": credentials.name, "csrf_token": csrf}
+
+    @app.get("/session")
+    def session_info(request: Request):
+        return {"name": current_operator(request)["name"]}
+
+    @app.post("/session/logout")
+    def logout(request: Request, response: Response):
+        operator = current_operator(request)
+        require_csrf(request, operator)
+        request.app.state.storage.delete_session(
+            token_hash(request.cookies["gatekeeper_session"]), operator["name"]
+        )
+        response.delete_cookie("gatekeeper_session")
+        return {"status": "logged_out"}
+
+    @app.post("/analyses")
+    def create_analysis(payload: AnalysisRequest, request: Request):
+        operator = current_operator(request)
+        require_csrf(request, operator)
+        settings = request.app.state.settings
+        if payload.environment != settings.environment:
+            raise HTTPException(status_code=400, detail="Environment is not configured")
+        try:
+            snapshot = request.app.state.github.observe(payload.commit_sha, settings.required_checks)
+        except GitHubUnavailable:
+            snapshot = Snapshot(
+                settings.repository, payload.commit_sha, settings.environment, settings.required_checks,
+                tuple(
+                    Observation(
+                        check["name"], check["kind"], check["source_id"], "unknown", None,
+                        reason="GitHub data is unavailable or invalid",
+                    )
+                    for check in settings.required_checks
+                ),
+                datetime.now(timezone.utc).isoformat(),
+            )
+        recommendation = recommend(snapshot, payload.action)
+        if payload.explanation_mode == "local_llm":
+            recommendation = explain_locally(recommendation, request.app.state.llm)
+        try:
+            return request.app.state.storage.save_analysis(snapshot, recommendation, operator["name"])
+        except DecisionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/recommendations/{recommendation_id}")
+    def get_recommendation(recommendation_id: int, request: Request):
+        current_operator(request)
+        result = request.app.state.storage.get_analysis(recommendation_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail="Recommendation not found")
+        return result
+
+    @app.get("/recommendations/{recommendation_id}/view")
+    def view_recommendation(recommendation_id: int, request: Request):
+        current_operator(request)
+        result = request.app.state.storage.get_analysis(recommendation_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail="Recommendation not found")
+        return templates.TemplateResponse(
+            request=request, name="recommendation.html", context={"analysis": result}
+        )
+
+    @app.post("/recommendations/{recommendation_id}/decision")
+    def decide(recommendation_id: int, payload: DecisionRequest, request: Request):
+        operator = current_operator(request)
+        require_csrf(request, operator)
+        try:
+            return request.app.state.storage.record_decision(
+                recommendation_id, operator["name"], token_hash(request.cookies["gatekeeper_session"]),
+                decision=payload.decision, action=payload.action, commit_sha=payload.commit_sha,
+                environment=payload.environment, fingerprint=payload.snapshot_fingerprint,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DecisionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    @app.post("/executions")
+    def disabled_execution(payload: ExecutionRequest, request: Request):
+        operator = current_operator(request)
+        require_csrf(request, operator)
+        raise HTTPException(status_code=503, detail="Execution disabled until trust safeguards are complete")
+
+    @app.get("/executions/{execution_id}")
+    def get_execution(execution_id: int, request: Request):
+        current_operator(request)
+        execution = request.app.state.storage.get_execution(execution_id)
+        if execution is None:
+            raise HTTPException(status_code=404, detail="Execution not found")
+        return execution
+
+    @app.post("/executions/{execution_id}/resolve")
+    def resolve_execution(execution_id: int, payload: ResolveRequest, request: Request):
+        operator = current_operator(request)
+        require_csrf(request, operator)
+        try:
+            return request.app.state.storage.resolve_execution(
+                execution_id, operator["name"], token_hash(request.cookies["gatekeeper_session"]), payload.reason
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DecisionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/audit")
+    def audit(request: Request, after_id: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=200)):
+        current_operator(request)
+        return request.app.state.storage.list_audit(after_id, limit)
+
+    @app.get("/audit/view")
+    def audit_view(request: Request, after_id: int = Query(default=0, ge=0)):
+        current_operator(request)
+        page = request.app.state.storage.list_audit(after_id, 100)
+        return templates.TemplateResponse(request=request, name="audit.html", context=page)
+
+    return app
+
+
+app = create_app()

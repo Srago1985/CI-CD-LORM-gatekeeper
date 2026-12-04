@@ -1,0 +1,111 @@
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(frozen=True)
+class Settings:
+    database: Path
+    repository: str
+    environment: str
+    required_checks: tuple[dict[str, Any], ...]
+    github_token: str = field(repr=False)
+    operator_name: str
+    operator_password: str = field(repr=False)
+    github_timeout: float = 10.0
+    llm_model: str | None = None
+    llm_port: int = 11434
+    workflow_ref: str | None = None
+    workflow_sha: str | None = None
+    initial_sha: str | None = None
+    promotion_min_count: int | None = None
+    promotion_min_period_seconds: int | None = None
+    workflow_timeout: int = 120
+
+    def __post_init__(self):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repository):
+            raise ValueError("GK_REPOSITORY must be an owner/repository identifier")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", self.environment):
+            raise ValueError("GK_ENVIRONMENT must name a training environment")
+        if self.environment.lower() in {"prod", "production"}:
+            raise ValueError("Production environments are not supported")
+        if not self.github_token or not self.operator_name or len(self.operator_password) < 12:
+            raise ValueError("A GitHub token, operator and password of at least 12 characters are required")
+        if not 0 < self.github_timeout <= 120:
+            raise ValueError("GK_GITHUB_TIMEOUT must be between 0 and 120 seconds")
+        if self.llm_model is not None and not re.fullmatch(r"[A-Za-z0-9._:/-]+", self.llm_model):
+            raise ValueError("GK_LLM_MODEL is invalid")
+        if not 1 <= self.llm_port <= 65535:
+            raise ValueError("GK_LLM_PORT is invalid")
+        if (self.workflow_ref is None) != (self.workflow_sha is None):
+            raise ValueError("GK_WORKFLOW_REF and GK_WORKFLOW_SHA must be configured together")
+        if self.workflow_ref is not None and (
+            not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_./-]*", self.workflow_ref)
+            or ".." in self.workflow_ref or "//" in self.workflow_ref
+        ):
+            raise ValueError("GK_WORKFLOW_REF is invalid")
+        if self.workflow_sha is not None and not re.fullmatch(r"[0-9a-f]{40}", self.workflow_sha):
+            raise ValueError("GK_WORKFLOW_SHA must be a full lowercase commit SHA")
+        if self.initial_sha is not None and not re.fullmatch(r"[0-9a-f]{40}", self.initial_sha):
+            raise ValueError("GK_INITIAL_SHA must be a full lowercase commit SHA")
+        if (self.promotion_min_count is None) != (self.promotion_min_period_seconds is None):
+            raise ValueError("Both promotion thresholds must be configured together")
+        if self.promotion_min_count is not None and self.promotion_min_count < 2:
+            raise ValueError("GK_PROMOTION_MIN_COUNT must be at least 2")
+        if self.promotion_min_period_seconds is not None and self.promotion_min_period_seconds <= 0:
+            raise ValueError("GK_PROMOTION_MIN_PERIOD_SECONDS must be positive")
+        if not 1 <= self.workflow_timeout <= 600:
+            raise ValueError("GK_WORKFLOW_TIMEOUT must be between 1 and 600 seconds")
+        if not self.required_checks:
+            raise ValueError("GK_REQUIRED_CHECKS must include at least one trusted check")
+        identities = set()
+        for check in self.required_checks:
+            if not isinstance(check, dict) or set(check) != {"name", "kind", "source_id"}:
+                raise ValueError("Each required check must contain name, kind and source_id")
+            name, kind, source_id = check["name"], check["kind"], check["source_id"]
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("Required check name must be nonempty")
+            if kind not in {"check_run", "status"}:
+                raise ValueError("Required check kind must be check_run or status")
+            if type(source_id) is not int or source_id <= 0:
+                raise ValueError("Required check source_id must be a positive numeric GitHub ID")
+            identity = (name, kind, source_id)
+            if identity in identities:
+                raise ValueError("Duplicate required check")
+            identities.add(identity)
+
+    @classmethod
+    def from_env(cls):
+        def required(name: str) -> str:
+            value = os.environ.get(name, "")
+            if not value:
+                raise ValueError(f"{name} is required")
+            return value
+
+        try:
+            checks = json.loads(required("GK_REQUIRED_CHECKS"))
+        except json.JSONDecodeError as exc:
+            raise ValueError("GK_REQUIRED_CHECKS must be a JSON array") from exc
+        if not isinstance(checks, list):
+            raise ValueError("GK_REQUIRED_CHECKS must be a JSON array")
+        return cls(
+            database=Path(required("GK_DATABASE")),
+            repository=required("GK_REPOSITORY"),
+            environment=required("GK_ENVIRONMENT"),
+            required_checks=tuple(checks),
+            github_token=required("GK_GITHUB_TOKEN"),
+            operator_name=required("GK_OPERATOR"),
+            operator_password=required("GK_OPERATOR_PASSWORD"),
+            github_timeout=float(os.environ.get("GK_GITHUB_TIMEOUT", "10")),
+            llm_model=os.environ.get("GK_LLM_MODEL") or None,
+            llm_port=int(os.environ.get("GK_LLM_PORT", "11434")),
+            workflow_ref=os.environ.get("GK_WORKFLOW_REF") or None,
+            workflow_sha=os.environ.get("GK_WORKFLOW_SHA") or None,
+            initial_sha=os.environ.get("GK_INITIAL_SHA") or None,
+            promotion_min_count=int(os.environ["GK_PROMOTION_MIN_COUNT"]) if os.environ.get("GK_PROMOTION_MIN_COUNT") else None,
+            promotion_min_period_seconds=int(os.environ["GK_PROMOTION_MIN_PERIOD_SECONDS"]) if os.environ.get("GK_PROMOTION_MIN_PERIOD_SECONDS") else None,
+            workflow_timeout=int(os.environ.get("GK_WORKFLOW_TIMEOUT", "120")),
+        )

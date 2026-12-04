@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><title>Учебный Release Gatekeeper</title></head>
+<body>
+  <h1>Учебный Release Gatekeeper</h1>
+  <p>Репозиторий: {{ repository }}; окружение: {{ environment }}</p>
+  <form id="login-form">
+    <h2>Вход оператора</h2>
+    <label>Имя <input name="name" autocomplete="username" required></label>
+    <label>Пароль <input name="password" type="password" autocomplete="current-password" required></label>
+    <button type="submit">Войти</button>
+  </form>
+  <form id="analysis-form">
+    <h2>Анализ CI</h2>
+    <label>Полный SHA коммита <input name="sha" pattern="[0-9a-f]{40}" required></label>
+    <label>Действие
+      <select name="action"><option value="deploy">Деплой</option><option value="rollback">Откат к выбранному SHA</option></select>
+    </label>
+    <label><input name="local_llm" type="checkbox"> Запросить объяснение локальной модели</label>
+    <button type="submit">Получить данные GitHub и анализ</button>
+  </form>
+  <p id="message" role="status" aria-live="polite"></p>
+  <p><a href="/audit/view">Журнал действий</a></p>
+  <script>
+    const message = document.getElementById("message");
+    const loginForm = document.getElementById("login-form");
+    loginForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const response = await fetch("/session", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({name: loginForm.elements.name.value, password: loginForm.elements.password.value})
+      });
+      loginForm.elements.password.value = "";
+      const result = await response.json();
+      if (!response.ok) { message.textContent = result.detail; return; }
+      sessionStorage.setItem("gatekeeper_csrf", result.csrf_token);
+      message.textContent = "Вход выполнен.";
+    });
+    const analysisForm = document.getElementById("analysis-form");
+    analysisForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const csrf = sessionStorage.getItem("gatekeeper_csrf");
+      if (!csrf) { message.textContent = "Сначала войдите как оператор."; return; }
+      const response = await fetch("/analyses", {
+        method: "POST",
+        headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
+        body: JSON.stringify({
+          commit_sha: analysisForm.elements.sha.value,
+          environment: {{ environment | tojson }},
+          action: analysisForm.elements.action.value,
+          explanation_mode: analysisForm.elements.local_llm.checked ? "local_llm" : "deterministic"
+        })
+      });
+      const result = await response.json();
+      if (!response.ok) { message.textContent = JSON.stringify(result.detail); return; }
+      window.location.assign("/recommendations/" + result.recommendation_id + "/view");
+    });
+  </script>
+</body>
+</html>

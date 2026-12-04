@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><title>Журнал Release Gatekeeper</title></head>
+<body>
+  <h1>Журнал</h1>
+  {% for event in events %}
+  <section>
+    <h2>#{{ event.id }} — {{ event.type }}</h2>
+    <p>Время: {{ event.timestamp }}; участник: {{ event.actor }}; результат: {{ event.result }}</p>
+    <p>Связанное решение: {{ event.action_id or "нет" }}</p>
+    {% if event.snapshot %}
+    <p>Репозиторий: {{ event.snapshot.repository }}; коммит: {{ event.snapshot.commit_sha }};
+       окружение: {{ event.snapshot.environment }}; снимок: {{ event.snapshot.fingerprint }}</p>
+    <ul>{% for fact in event.recommendation.facts %}<li>{{ fact }}</li>{% endfor %}</ul>
+    <p>Рекомендация: {{ event.recommendation.action }}; риски: {{ event.recommendation.risks }}</p>
+    {% endif %}
+    <p>Доказательства: {{ event.evidence }}</p>
+  </section>
+  {% endfor %}
+  {% if next_after_id %}<a href="/audit/view?after_id={{ next_after_id }}">Следующая страница</a>{% endif %}
+  <p><a href="/">На главную</a></p>
+</body>
+</html>

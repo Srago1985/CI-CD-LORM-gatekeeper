@@ -1,0 +1,39 @@
+name: Training deployment simulation
+
+run-name: Training operation ${{ inputs.operation_id }} commit ${{ inputs.commit_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation_id:
+        description: Gatekeeper operation ID
+        required: true
+        type: string
+      commit_sha:
+        description: Commit SHA to simulate
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate input and prepare result
+        env:
+          OPERATION_ID: ${{ inputs.operation_id }}
+          TARGET_SHA: ${{ inputs.commit_sha }}
+        shell: bash
+        run: |
+          [[ "$OPERATION_ID" =~ ^[0-9]+$ ]]
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+          jq -n --arg operation_id "$OPERATION_ID" --arg commit_sha "$TARGET_SHA" \
+            '{operation_id: $operation_id, commit_sha: $commit_sha}' > gatekeeper-result.json
+      - name: Upload training result
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gatekeeper-result
+          path: gatekeeper-result.json
+          if-no-files-found: error
+          retention-days: 1

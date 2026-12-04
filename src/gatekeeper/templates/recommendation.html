@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><title>Рекомендация CI/CD Gatekeeper</title></head>
+<body>
+  <h1>Рекомендация № {{ analysis.recommendation_id }}</h1>
+  <p>Репозиторий: {{ analysis.snapshot.repository }}</p>
+  <p>Коммит: <code>{{ analysis.snapshot.commit_sha }}</code></p>
+  <p>Окружение: {{ analysis.snapshot.environment }}</p>
+  <p>Отпечаток снимка: <code>{{ analysis.snapshot.fingerprint }}</code></p>
+  <p>Время получения: {{ analysis.snapshot.observed_at }}</p>
+  <h2>Факты и источники</h2>
+  <ul>{% for fact in analysis.recommendation.facts %}<li>{{ fact }}</li>{% endfor %}</ul>
+  <p>Режим: {{ analysis.recommendation.mode }}</p>
+  {% if analysis.recommendation.llm_status != "not_requested" %}
+  <p>Локальная модель: {{ analysis.recommendation.llm_status }}</p>
+  {% if analysis.recommendation.llm_explanation %}
+  <p>Непроверенное объяснение модели: {{ analysis.recommendation.llm_explanation }}</p>
+  {% endif %}
+  {% endif %}
+  <h2>Предложение: {{ analysis.recommendation.action }}</h2>
+  <p>Ожидаемый результат: {{ analysis.recommendation.expected_result }}</p>
+  <p>Неопределённость: {{ analysis.recommendation.uncertainty }}</p>
+  <p>Риски: {{ analysis.recommendation.risks }}</p>
+  <p>Откат: {{ analysis.recommendation.rollback }}</p>
+  <p>Альтернатива: {{ analysis.recommendation.alternative }}</p>
+  <p>Рекомендация не является разрешением на действие.</p>
+  {% if analysis.recommendation.subject_action == "rollback" %}
+  <p>Цель отката выбрана оператором; её пригодность необходимо проверить до исполнения.</p>
+  {% endif %}
+  <p>Неатомарность: GitHub может измениться между проверкой и действием.</p>
+  <form id="decision-form">
+    <label><input type="checkbox" id="acknowledged" required> Я изучил факты, риски, откат и контекст.</label>
+    <button type="submit" value="approved" {% if analysis.recommendation.action == "delay" %}disabled{% endif %}>Одобрить</button>
+    <button type="submit" value="rejected">Отклонить</button>
+  </form>
+  <p id="decision-result" role="status" aria-live="polite"></p>
+  <p>Исполнение пока отключено до завершения защит L4.</p>
+  <script>
+    const form = document.getElementById("decision-form");
+    const result = document.getElementById("decision-result");
+    const context = {{ {
+      "action": analysis.recommendation.subject_action | default("deploy"),
+      "commit_sha": analysis.snapshot.commit_sha,
+      "environment": analysis.snapshot.environment,
+      "snapshot_fingerprint": analysis.snapshot.fingerprint
+    } | tojson }};
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const csrf = sessionStorage.getItem("gatekeeper_csrf");
+      if (!csrf) { result.textContent = "Войдите как оператор на главной странице."; return; }
+      const response = await fetch("/recommendations/{{ analysis.recommendation_id }}/decision", {
+        method: "POST",
+        headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
+        body: JSON.stringify({...context, decision: event.submitter.value, acknowledged: true})
+      });
+      const body = await response.json();
+      result.textContent = response.ok ? "Решение записано: " + body.decision : JSON.stringify(body.detail);
+      if (response.ok) {
+        form.querySelectorAll("button").forEach((button) => { button.disabled = true; });
+      }
+    });
+  </script>
+</body>
+</html>

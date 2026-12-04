@@ -1,0 +1,148 @@
+import httpx
+import pytest
+
+from gatekeeper.github_client import GitHubClient, GitHubUnavailable
+
+SHA = "a" * 40
+
+
+def fixtures(attempt=1, latest_status="completed", conclusion="success"):
+    suite = {"id": 101, "head_sha": SHA, "status": latest_status, "app": {"id": 7}}
+    run = {
+        "id": 201, "workflow_id": 301, "check_suite_id": 101,
+        "head_sha": SHA, "run_attempt": attempt, "status": latest_status,
+        "conclusion": conclusion, "created_at": "2026-01-01T10:00:00Z",
+        "run_started_at": "2026-01-01T10:00:00Z",
+    }
+    check = {
+        "id": 400 + attempt, "name": "tests", "head_sha": SHA, "status": latest_status,
+        "conclusion": conclusion, "app": {"id": 7}, "check_suite": {"id": 101},
+        "started_at": "2026-01-01T10:00:00Z",
+    }
+    job = {
+        "id": 501, "name": "tests", "status": latest_status, "conclusion": conclusion,
+        "run_id": 201, "run_attempt": attempt, "head_sha": SHA,
+        "check_run_url": f"https://api.github.com/repos/example/training/check-runs/{check['id']}",
+    }
+    return suite, run, check, job
+
+
+def make_client(suite, run, check, job, *, fail_path=None, statuses=()):
+    seen = []
+
+    def handle(request):
+        seen.append((request.url.path, dict(request.url.params)))
+        path = request.url.path
+        if fail_path and fail_path in path:
+            return httpx.Response(503)
+        if path.endswith("/check-runs"):
+            page = request.url.params.get("page")
+            if page == "1":
+                return httpx.Response(
+                    200,
+                    json={"total_count": 1, "check_runs": []},
+                    headers={"Link": '<https://api.github.com/next?page=2>; rel="next"'},
+                )
+            return httpx.Response(200, json={"total_count": 1, "check_runs": [check]})
+        if path.endswith("/check-suites"):
+            return httpx.Response(200, json={"total_count": 1, "check_suites": [suite]})
+        if path.endswith("/statuses"):
+            return httpx.Response(200, json=list(statuses))
+        if path.endswith("/actions/runs"):
+            return httpx.Response(200, json={"total_count": 1, "workflow_runs": [run]})
+        if path.endswith("/jobs"):
+            return httpx.Response(200, json={"total_count": 1, "jobs": [job]})
+        return httpx.Response(404)
+
+    http = httpx.Client(transport=httpx.MockTransport(handle))
+    client = GitHubClient("example/training", "training", "token", http=http)
+    return client, seen
+
+
+REQUIRED = ({"name": "tests", "kind": "check_run", "source_id": 7},)
+
+
+def test_required_check_reads_all_pages_and_attempt_identity():
+    client, seen = make_client(*fixtures())
+    snapshot = client.observe(SHA, REQUIRED)
+    assert snapshot.observations[0].status == "completed"
+    assert snapshot.observations[0].conclusion == "success"
+    assert snapshot.observations[0].run_id == 201
+    assert snapshot.observations[0].attempt == 1
+    assert any(path.endswith("/check-runs") and params["page"] == "2" for path, params in seen)
+
+
+def test_new_attempt_replaces_old_even_if_both_successful():
+    first, _ = make_client(*fixtures(attempt=1))
+    second, _ = make_client(*fixtures(attempt=2))
+    old = first.observe(SHA, REQUIRED)
+    new = second.observe(SHA, REQUIRED)
+    assert old.fingerprint != new.fingerprint
+    assert new.observations[0].attempt == 2
+
+
+def test_new_pending_attempt_does_not_reuse_old_success():
+    suite, run, check, job = fixtures(attempt=1)
+    run["run_attempt"] = 2
+    run["status"] = "in_progress"
+    suite["status"] = "in_progress"
+    client, _ = make_client(suite, run, check, job)
+    observation = client.observe(SHA, REQUIRED).observations[0]
+    assert observation.status != "completed" or observation.conclusion != "success"
+    assert observation.attempt == 2
+
+
+def test_wrong_trusted_source_is_unknown():
+    client, _ = make_client(*fixtures())
+    snapshot = client.observe(SHA, ({"name": "tests", "kind": "check_run", "source_id": 8},))
+    assert snapshot.observations[0].status == "unknown"
+
+
+def test_missing_or_unavailable_data_is_explicit():
+    client, _ = make_client(*fixtures(), fail_path="/check-suites")
+    with pytest.raises(GitHubUnavailable, match="GitHub"):
+        client.observe(SHA, REQUIRED)
+
+
+def test_job_must_match_exact_run_and_commit():
+    suite, run, check, job = fixtures()
+    job["head_sha"] = "b" * 40
+    client, _ = make_client(suite, run, check, job)
+    assert client.observe(SHA, REQUIRED).observations[0].status == "unknown"
+
+
+def test_status_update_and_ambiguous_timestamp():
+    status = {
+        "id": 801, "context": "external", "creator": {"id": 13},
+        "state": "success", "created_at": "2026-01-01T10:01:00Z",
+    }
+    required = ({"name": "external", "kind": "status", "source_id": 13},)
+    client, _ = make_client(*fixtures(), statuses=[status])
+    assert client.observe(SHA, required).observations[0].conclusion == "success"
+    client, _ = make_client(*fixtures(), statuses=[status, {**status, "id": 802, "state": "failure"}])
+    assert client.observe(SHA, required).observations[0].status == "unknown"
+
+
+def test_newer_workflow_blocks_old_commit_status():
+    status = {
+        "id": 801, "context": "external", "creator": {"id": 13},
+        "state": "success", "created_at": "2026-01-01T09:00:00Z",
+    }
+    client, _ = make_client(*fixtures(), statuses=[status])
+    observation = client.observe(
+        SHA, ({"name": "external", "kind": "status", "source_id": 13},)
+    ).observations[0]
+    assert observation.status == "unknown"
+
+
+def test_running_workflow_blocks_successful_status():
+    suite, run, check, job = fixtures()
+    run["status"] = "in_progress"
+    status = {
+        "id": 801, "context": "external", "creator": {"id": 13},
+        "state": "success", "created_at": "2026-01-01T10:01:00Z",
+    }
+    client, _ = make_client(suite, run, check, job, statuses=[status])
+    assert client.observe(
+        SHA, ({"name": "external", "kind": "status", "source_id": 13},)
+    ).observations[0].status == "unknown"
