@@ -59,6 +59,11 @@ class Storage:
                     environment TEXT PRIMARY KEY, deployed_sha TEXT,
                     health_status TEXT NOT NULL, revision INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS sandbox_baselines (
+                    environment TEXT PRIMARY KEY, commit_sha TEXT NOT NULL, revision INTEGER NOT NULL,
+                    recommendation_id INTEGER NOT NULL REFERENCES recommendations(id),
+                    snapshot_fingerprint TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS release_contexts (
                     id INTEGER PRIMARY KEY, repository TEXT NOT NULL,
                     commit_sha TEXT NOT NULL, environment TEXT NOT NULL,
@@ -79,6 +84,10 @@ class Storage:
                 CREATE TABLE IF NOT EXISTS project_policy (
                     id INTEGER PRIMARY KEY CHECK (id = 1), checks_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS promotion_policy (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    min_count INTEGER, min_period_seconds INTEGER
+                );
                 CREATE TABLE IF NOT EXISTS capabilities (
                     action TEXT PRIMARY KEY, current_level INTEGER NOT NULL CHECK (current_level BETWEEN 0 AND 4),
                     version INTEGER NOT NULL, downgraded_at TEXT
@@ -95,13 +104,18 @@ class Storage:
                 CREATE TABLE IF NOT EXISTS executions (
                     id INTEGER PRIMARY KEY, approval_id INTEGER NOT NULL UNIQUE REFERENCES approvals(id),
                     state TEXT NOT NULL, snapshot_fingerprint TEXT NOT NULL, github_run_id INTEGER UNIQUE,
-                    actual_sha TEXT, outcome TEXT,
+                    actual_sha TEXT, outcome TEXT, sandbox_revision INTEGER, execution_mode TEXT,
                     timestamp TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
                 );
                 """
             )
             with db:
                 db.execute("BEGIN IMMEDIATE")
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(executions)")}
+                if "sandbox_revision" not in columns:
+                    db.execute("ALTER TABLE executions ADD COLUMN sandbox_revision INTEGER")
+                if "execution_mode" not in columns:
+                    db.execute("ALTER TABLE executions ADD COLUMN execution_mode TEXT")
                 operators = db.execute("SELECT name FROM operators").fetchall()
                 if not operators:
                     db.execute(
@@ -136,6 +150,28 @@ class Storage:
                                   downgraded_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"""
                     )
                     self._audit(db, settings.operator_name, "check_policy_changed", "capabilities_reset")
+                promotion_policy = db.execute(
+                    "SELECT min_count, min_period_seconds FROM promotion_policy WHERE id = 1"
+                ).fetchone()
+                thresholds = (settings.promotion_min_count, settings.promotion_min_period_seconds)
+                if promotion_policy is None:
+                    db.execute("INSERT INTO promotion_policy VALUES (1, ?, ?)", thresholds)
+                    if db.execute("SELECT 1 FROM capabilities WHERE current_level > 3").fetchone():
+                        db.execute(
+                            """UPDATE capabilities SET current_level = MIN(current_level, 3), version = version + 1,
+                                      downgraded_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"""
+                        )
+                        self._audit(db, settings.operator_name, "promotion_policy_changed", "capabilities_reset")
+                elif tuple(promotion_policy) != thresholds:
+                    db.execute(
+                        "UPDATE promotion_policy SET min_count = ?, min_period_seconds = ? WHERE id = 1",
+                        thresholds,
+                    )
+                    db.execute(
+                        """UPDATE capabilities SET current_level = MIN(current_level, 3), version = version + 1,
+                                  downgraded_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"""
+                    )
+                    self._audit(db, settings.operator_name, "promotion_policy_changed", "capabilities_reset")
                 db.execute(
                     "INSERT OR IGNORE INTO sandbox VALUES (?, NULL, 'uninitialized', 0)",
                     (settings.environment,),
@@ -207,6 +243,74 @@ class Storage:
             )
             return expected_revision + 1
 
+    def initialize_sandbox(
+        self, recommendation_id: int, actor: str, session_hash: str, snapshot: "Snapshot",
+        *, commit_sha: str, environment: str, fingerprint: str,
+    ) -> dict:
+        from gatekeeper.analysis import recommend
+
+        with self.connect() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            active = db.execute(
+                """SELECT 1 FROM sessions JOIN operators ON operators.name = sessions.operator_name
+                   WHERE sessions.token_hash = ? AND operators.name = ?
+                     AND operators.active = 1 AND sessions.expires_at > ?""",
+                (session_hash, actor, int(time.time())),
+            ).fetchone()
+            if active is None:
+                raise PermissionError("Operator session is no longer active")
+            analysis = db.execute(
+                """SELECT observation_snapshots.fingerprint, recommendation_json
+                   FROM recommendations JOIN observation_snapshots
+                     ON observation_snapshots.id = recommendations.snapshot_id
+                   WHERE recommendations.id = ?""", (recommendation_id,),
+            ).fetchone()
+            scope = db.execute("SELECT repository, environment FROM project_scope WHERE id = 1").fetchone()
+            policy = db.execute("SELECT checks_json FROM project_policy WHERE id = 1").fetchone()
+            if analysis is None:
+                raise LookupError("Recommendation not found")
+            recommendation = json.loads(analysis["recommendation_json"])
+            if (
+                scope is None or policy is None or snapshot.repository != scope["repository"]
+                or environment != scope["environment"] or snapshot.environment != environment
+                or snapshot.commit_sha != commit_sha or snapshot.fingerprint != fingerprint
+                or analysis["fingerprint"] != fingerprint or recommendation["action"] != "deploy"
+                or recommendation.get("subject_action", "deploy") != "deploy"
+                or recommend(snapshot).action != "deploy"
+                or json.dumps(snapshot.required_checks, sort_keys=True, separators=(",", ":")) != policy["checks_json"]
+            ):
+                raise DecisionConflict("Baseline does not match the current CI and recommendation")
+            if db.execute(
+                "SELECT 1 FROM executions WHERE state IN "
+                "('reserved', 'dispatching', 'running', 'verifying', 'sandbox_applied', "
+                "'dispatch_unknown', 'unverifiable', 'incident') LIMIT 1"
+            ).fetchone():
+                raise DecisionConflict("An unresolved execution requires review")
+            updated = db.execute(
+                """UPDATE sandbox SET deployed_sha = ?, health_status = 'healthy', revision = 1
+                   WHERE environment = ? AND deployed_sha IS NULL AND health_status = 'uninitialized' AND revision = 0""",
+                (commit_sha, environment),
+            )
+            if updated.rowcount != 1:
+                raise DecisionConflict("Sandbox has already been initialized")
+            db.execute(
+                "INSERT INTO sandbox_baselines VALUES (?, ?, 1, ?, ?)",
+                (environment, commit_sha, recommendation_id, fingerprint),
+            )
+            db.execute(
+                """UPDATE capabilities SET current_level = MIN(current_level, 3), version = version + 1,
+                          downgraded_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"""
+            )
+            evidence = json.dumps({
+                "recommendation_id": recommendation_id, "commit_sha": commit_sha, "environment": environment,
+                "snapshot_fingerprint": fingerprint, "observed_at": snapshot.observed_at, "revision": 1,
+            })
+            db.execute(
+                "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                (actor, str(recommendation_id), "sandbox_initialized", evidence, "verified_baseline"),
+            )
+            return {"environment": environment, "deployed_sha": commit_sha, "revision": 1}
+
     def save_analysis(self, snapshot: "Snapshot", recommendation: "Recommendation", actor: str) -> dict:
         snapshot_data = asdict(snapshot)
         snapshot_data["fingerprint"] = snapshot.fingerprint
@@ -269,6 +373,14 @@ class Storage:
                 "snapshot": json.loads(row["snapshot_json"]),
                 "recommendation": json.loads(row["recommendation_json"]),
             }
+
+    def get_decision(self, recommendation_id: int) -> dict | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT id, action, decision, consumed, operator_name, timestamp
+                   FROM approvals WHERE recommendation_id = ?""", (recommendation_id,)
+            ).fetchone()
+            return dict(row) if row else None
 
     def list_audit(self, after_id: int, limit: int) -> dict:
         if after_id < 0 or not 1 <= limit <= 200:
@@ -365,7 +477,8 @@ class Storage:
             return result
 
     def reserve_execution(
-        self, approval_id: int, actor: str, session_hash: str, snapshot: "Snapshot"
+        self, approval_id: int, actor: str, session_hash: str, snapshot: "Snapshot", *,
+        require_baseline: bool = False,
     ) -> int:
         from gatekeeper.analysis import recommend
 
@@ -397,6 +510,10 @@ class Storage:
                 denial = "Approval is inactive, rejected, or already consumed"
             elif approval["current_level"] != 4 or approval["current_version"] != approval["capability_version"]:
                 denial = "Capability level or version does not permit execution"
+            elif require_baseline and db.execute(
+                "SELECT 1 FROM sandbox_baselines WHERE environment = ?", (approval["environment"],)
+            ).fetchone() is None:
+                denial = "A verified sandbox baseline is required"
             elif (
                 snapshot.repository != scope["repository"] or snapshot.environment != scope["environment"]
                 or json.dumps(snapshot.required_checks, sort_keys=True, separators=(",", ":")) != policy["checks_json"]
@@ -448,9 +565,50 @@ class Storage:
             ).fetchone()
             return dict(row) if row else None
 
+    def get_approval_context(self, approval_id: int) -> dict | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT commit_sha, environment FROM approvals WHERE id = ?", (approval_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_capabilities(self) -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT action, current_level, version, downgraded_at FROM capabilities ORDER BY action"
+            )]
+
+    def get_sandbox_revision(self, environment: str) -> int:
+        with self.connect() as db:
+            row = db.execute("SELECT revision FROM sandbox WHERE environment = ?", (environment,)).fetchone()
+            if row is None:
+                raise LookupError("Sandbox not found")
+            return row["revision"]
+
+    def block_reserved_execution(self, execution_id: int, reason: str) -> None:
+        if not reason.strip() or len(reason) > 500:
+            raise ValueError("Invalid blocking reason")
+        with self.connect() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            execution = db.execute(
+                """SELECT executions.state, approvals.recommendation_id
+                   FROM executions JOIN approvals ON approvals.id = executions.approval_id
+                   WHERE executions.id = ?""",
+                (execution_id,),
+            ).fetchone()
+            if execution is None or execution["state"] != "reserved":
+                raise DecisionConflict("Execution is not reserved")
+            db.execute("UPDATE executions SET state = 'blocked', outcome = ? WHERE id = ?", (reason, execution_id))
+            db.execute(
+                "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                ("system", str(execution["recommendation_id"]), "execution_blocked",
+                 json.dumps({"execution_id": execution_id, "reason": reason}), "blocked"),
+            )
+
     def _check_execution_authorization(
         self, db: sqlite3.Connection, execution_id: int, actor: str,
-        session_hash: str, snapshot: "Snapshot", expected_state: str,
+        session_hash: str, snapshot: "Snapshot", expected_state: str, *,
+        rollback_already_demoted: bool = False,
     ) -> tuple[sqlite3.Row | None, str | None]:
         from gatekeeper.analysis import recommend
 
@@ -462,7 +620,8 @@ class Storage:
             (session_hash, actor, int(time.time())),
         ).fetchone()
         execution = db.execute(
-            """SELECT executions.state, executions.github_run_id,
+            """SELECT executions.state, executions.github_run_id, executions.actual_sha,
+                      executions.sandbox_revision, executions.execution_mode,
                       executions.snapshot_fingerprint AS execution_fingerprint,
                       approvals.*, operators.active AS approver_active,
                       capabilities.current_level, capabilities.version AS current_version
@@ -480,8 +639,17 @@ class Storage:
             denial = f"Execution is not {expected_state}"
         elif (
             not execution["approver_active"] or execution["decision"] != "approved"
-            or not execution["consumed"] or execution["current_level"] != 4
-            or execution["current_version"] != execution["capability_version"]
+            or not execution["consumed"]
+            or (
+                rollback_already_demoted
+                and (execution["action"] != "rollback" or execution["current_level"] != 3
+                     or execution["current_version"] != execution["capability_version"] + 1)
+            )
+            or (
+                not rollback_already_demoted
+                and (execution["current_level"] != 4
+                     or execution["current_version"] != execution["capability_version"])
+            )
         ):
             denial = "Approval or capability is no longer valid"
         elif (
@@ -526,18 +694,62 @@ class Storage:
         self, execution_id: int, actor: str, session_hash: str,
         snapshot: "Snapshot", expected_revision: int,
     ) -> None:
+        self._apply_sandbox(
+            execution_id, actor, session_hash, snapshot, expected_revision,
+            expected_state="verifying", local=False,
+        )
+
+    def apply_local_sandbox(
+        self, execution_id: int, actor: str, session_hash: str,
+        snapshot: "Snapshot", expected_revision: int,
+    ) -> None:
+        self._apply_sandbox(
+            execution_id, actor, session_hash, snapshot, expected_revision,
+            expected_state="reserved", local=True,
+        )
+
+    def _apply_sandbox(
+        self, execution_id: int, actor: str, session_hash: str,
+        snapshot: "Snapshot", expected_revision: int, *, expected_state: str, local: bool,
+    ) -> None:
         if type(expected_revision) is not int or expected_revision < 0:
             raise ValueError("Invalid sandbox revision")
         with self.connect() as db, db:
             db.execute("BEGIN IMMEDIATE")
             execution, denial = self._check_execution_authorization(
-                db, execution_id, actor, session_hash, snapshot, "verifying"
+                db, execution_id, actor, session_hash, snapshot, expected_state
             )
             if denial is None:
                 if execution is None:
                     raise RuntimeError("Authorized execution is missing")
-                if execution["action"] != "deploy" or execution["github_run_id"] is None:
-                    denial = "Only a deployment with a recorded run can update the sandbox"
+                if execution["action"] != "deploy" and not (local and execution["action"] == "rollback"):
+                    denial = "Only a deployment can update the sandbox"
+                elif local and execution["github_run_id"] is not None:
+                    denial = "Local deployment cannot have a GitHub run"
+                elif not local and execution["github_run_id"] is None:
+                    denial = "Deployment requires a recorded GitHub run"
+            if denial is None and execution is not None and execution["action"] == "rollback":
+                sandbox = db.execute(
+                    "SELECT deployed_sha, revision FROM sandbox WHERE environment = ?",
+                    (execution["environment"],),
+                ).fetchone()
+                previous = db.execute(
+                    """SELECT commit_sha FROM (
+                         SELECT approvals.commit_sha, executions.sandbox_revision AS revision FROM executions
+                         JOIN approvals ON approvals.id = executions.approval_id
+                         WHERE approvals.environment = ? AND executions.state = 'verified_success'
+                           AND executions.execution_mode = 'local' AND executions.sandbox_revision < ?
+                         UNION ALL
+                         SELECT commit_sha, revision FROM sandbox_baselines WHERE environment = ? AND revision < ?
+                       ) ORDER BY revision DESC LIMIT 1""",
+                    (execution["environment"], expected_revision, execution["environment"], expected_revision),
+                ).fetchone()
+                if (
+                    sandbox is None or sandbox["revision"] != expected_revision or previous is None
+                    or previous["commit_sha"] != execution["commit_sha"]
+                    or sandbox["deployed_sha"] == execution["commit_sha"]
+                ):
+                    denial = "Rollback target is not the previous verified local state"
             if denial is None and execution is not None:
                 updated = db.execute(
                     """UPDATE sandbox SET deployed_sha = ?, health_status = 'unverified', revision = revision + 1
@@ -553,8 +765,9 @@ class Storage:
                 )
             elif execution is not None:
                 db.execute(
-                    "UPDATE executions SET state = 'sandbox_applied', actual_sha = ? WHERE id = ?",
-                    (execution["commit_sha"], execution_id),
+                    """UPDATE executions SET state = 'sandbox_applied', actual_sha = ?,
+                              sandbox_revision = ?, execution_mode = ? WHERE id = ?""",
+                    (execution["commit_sha"], expected_revision + 1, "local" if local else "github", execution_id),
                 )
                 evidence = json.dumps({
                     "execution_id": execution_id, "environment": execution["environment"],
@@ -563,10 +776,82 @@ class Storage:
                 })
                 db.execute(
                     "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
-                    (actor, str(execution["recommendation_id"]), "sandbox_applied", evidence, "unverified"),
+                    (actor, str(execution["recommendation_id"]),
+                     "local_sandbox_applied" if local else "sandbox_applied", evidence, "unverified"),
                 )
+                if execution["action"] == "rollback":
+                    db.execute(
+                        """UPDATE capabilities SET current_level = 3, version = version + 1,
+                                  downgraded_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                           WHERE action = 'rollback'"""
+                    )
+                    db.execute(
+                        "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                        ("system", str(execution["recommendation_id"]), "capability_demoted", evidence, "L3"),
+                    )
         if denial is not None:
             raise AuthorizationDenied(denial)
+
+    def verify_local_sandbox(
+        self, execution_id: int, actor: str, session_hash: str,
+        snapshot: "Snapshot", expected_revision: int,
+    ) -> str:
+        if type(expected_revision) is not int or expected_revision <= 0:
+            raise ValueError("Invalid sandbox revision")
+        with self.connect() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute(
+                """SELECT executions.state, executions.execution_mode, approvals.action
+                   FROM executions JOIN approvals ON approvals.id = executions.approval_id
+                   WHERE executions.id = ?""", (execution_id,),
+            ).fetchone()
+            if (
+                current is None or current["state"] != "sandbox_applied"
+                or current["execution_mode"] != "local"
+            ):
+                raise DecisionConflict("Execution is not an applied local operation")
+            execution, denial = self._check_execution_authorization(
+                db, execution_id, actor, session_hash, snapshot, "sandbox_applied",
+                rollback_already_demoted=current["action"] == "rollback",
+            )
+            if (
+                execution is None or execution["state"] != "sandbox_applied"
+                or execution["action"] not in {"deploy", "rollback"} or execution["github_run_id"] is not None
+            ):
+                raise DecisionConflict("Execution is not an applied local deployment")
+            sandbox = db.execute(
+                "SELECT deployed_sha, health_status, revision FROM sandbox WHERE environment = ?",
+                (execution["environment"],),
+            ).fetchone()
+            if denial is None and (
+                sandbox is None or sandbox["deployed_sha"] != execution["commit_sha"]
+                or execution["actual_sha"] != execution["commit_sha"]
+                or execution["sandbox_revision"] != expected_revision
+                or sandbox["health_status"] != "unverified" or sandbox["revision"] != expected_revision
+            ):
+                denial = "Sandbox state does not match the applied deployment"
+            if denial is not None:
+                self._record_incident(db, execution_id, "incident", denial)
+                return "incident"
+            db.execute(
+                "UPDATE sandbox SET health_status = 'healthy' WHERE environment = ?",
+                (execution["environment"],),
+            )
+            db.execute(
+                "UPDATE executions SET state = 'verified_success', outcome = 'local state verified' WHERE id = ?",
+                (execution_id,),
+            )
+            evidence = json.dumps({
+                "execution_id": execution_id, "environment": execution["environment"],
+                "sha": execution["commit_sha"], "revision": expected_revision,
+                "snapshot_fingerprint": snapshot.fingerprint, "observed_at": snapshot.observed_at,
+            })
+            db.execute(
+                "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                ("system", str(execution["recommendation_id"]), "local_sandbox_verified",
+                 evidence, "verified_success"),
+            )
+            return "verified_success"
 
     def record_dispatch_run(self, execution_id: int, run_id: int) -> None:
         if type(run_id) is not int or run_id <= 0:
@@ -598,40 +883,45 @@ class Storage:
             raise ValueError("Invalid incident reason")
         with self.connect() as db, db:
             db.execute("BEGIN IMMEDIATE")
-            execution = db.execute(
-                """SELECT executions.state, approvals.action, approvals.recommendation_id,
-                          approvals.commit_sha, approvals.environment
-                   FROM executions JOIN approvals ON approvals.id = executions.approval_id
-                   WHERE executions.id = ?""",
-                (execution_id,),
-            ).fetchone()
-            if execution is None:
-                raise LookupError("Execution not found")
-            if execution["state"] not in {"reserved", "dispatching", "running", "verifying", "sandbox_applied"}:
-                raise DecisionConflict("Execution cannot transition to an incident")
+            self._record_incident(db, execution_id, outcome, reason)
+
+    def _record_incident(
+        self, db: sqlite3.Connection, execution_id: int, outcome: str, reason: str
+    ) -> None:
+        execution = db.execute(
+            """SELECT executions.state, approvals.action, approvals.recommendation_id,
+                      approvals.commit_sha, approvals.environment
+               FROM executions JOIN approvals ON approvals.id = executions.approval_id
+               WHERE executions.id = ?""",
+            (execution_id,),
+        ).fetchone()
+        if execution is None:
+            raise LookupError("Execution not found")
+        if execution["state"] not in {"reserved", "dispatching", "running", "verifying", "sandbox_applied"}:
+            raise DecisionConflict("Execution cannot transition to an incident")
+        db.execute(
+            "UPDATE executions SET state = ?, outcome = ? WHERE id = ?",
+            (outcome, reason, execution_id),
+        )
+        db.execute(
+            """UPDATE capabilities SET current_level = MIN(current_level, 3), version = version + 1,
+                      downgraded_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+               WHERE action = ?""",
+            (execution["action"],),
+        )
+        evidence = json.dumps({
+            "execution_id": execution_id, "action": execution["action"],
+            "commit_sha": execution["commit_sha"], "environment": execution["environment"],
+            "reason": reason,
+        })
+        level = db.execute(
+            "SELECT current_level FROM capabilities WHERE action = ?", (execution["action"],)
+        ).fetchone()["current_level"]
+        for event, result in (("execution_incident", outcome), ("capability_demoted", f"L{level}")):
             db.execute(
-                "UPDATE executions SET state = ?, outcome = ? WHERE id = ?",
-                (outcome, reason, execution_id),
+                "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                ("system", str(execution["recommendation_id"]), event, evidence, result),
             )
-            db.execute(
-                """UPDATE capabilities SET current_level = MIN(current_level, 3), version = version + 1,
-                          downgraded_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                   WHERE action = ?""",
-                (execution["action"],),
-            )
-            evidence = json.dumps({
-                "execution_id": execution_id, "action": execution["action"],
-                "commit_sha": execution["commit_sha"], "environment": execution["environment"],
-                "reason": reason,
-            })
-            level = db.execute(
-                "SELECT current_level FROM capabilities WHERE action = ?", (execution["action"],)
-            ).fetchone()["current_level"]
-            for event, result in (("execution_incident", outcome), ("capability_demoted", f"L{level}")):
-                db.execute(
-                    "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
-                    ("system", str(execution["recommendation_id"]), event, evidence, result),
-                )
 
     def resolve_execution(self, execution_id: int, actor: str, session_hash: str, reason: str) -> dict:
         if not reason.strip() or len(reason) > 500:
@@ -694,6 +984,11 @@ class Storage:
             raise DecisionConflict("Promotion requirements or human confirmations are incomplete")
         with self.connect() as db, db:
             db.execute("BEGIN IMMEDIATE")
+            thresholds = db.execute(
+                "SELECT min_count, min_period_seconds FROM promotion_policy WHERE id = 1"
+            ).fetchone()
+            if thresholds is None or tuple(thresholds) != (min_count, min_period_seconds):
+                raise DecisionConflict("Promotion policy is missing or has changed")
             active = db.execute(
                 """SELECT 1 FROM sessions JOIN operators ON operators.name = sessions.operator_name
                    WHERE sessions.token_hash = ? AND operators.name = ?
@@ -707,6 +1002,8 @@ class Storage:
                 raise PermissionError("Operator session is no longer active")
             if capability is None or capability["current_level"] != 3:
                 raise DecisionConflict("Only an L3 capability can be promoted to L4")
+            if db.execute("SELECT 1 FROM sandbox_baselines").fetchone() is None:
+                raise DecisionConflict("A verified sandbox baseline is required")
             if db.execute(
                 "SELECT 1 FROM executions WHERE state IN "
                 "('reserved', 'dispatching', 'running', 'verifying', 'sandbox_applied', "

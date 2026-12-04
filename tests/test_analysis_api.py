@@ -1,4 +1,5 @@
 import sqlite3
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -101,6 +102,35 @@ def test_requested_unconfigured_model_is_reported_without_claiming_llm_output(cl
     assert recommendation["mode"] == "deterministic"
     assert recommendation["llm_status"] == "not_configured"
     assert recommendation["llm_explanation"] is None
+
+
+def test_configured_model_uses_timeout_and_returns_explanation(settings, monkeypatch):
+    seen = {}
+
+    class Model:
+        def __init__(self, model, *, port, timeout):
+            seen.update(model=model, port=port, timeout=timeout)
+
+        def explain(self, recommendation):
+            return "CI facts explained"
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("gatekeeper.app.LocalExplainer", Model)
+    configured = replace(settings, llm_model="phi3:latest", llm_timeout=180)
+    with TestClient(
+        create_app(configured, github=FakeGitHub()),
+        base_url="http://localhost", client=("127.0.0.1", 50000),
+    ) as instance:
+        headers = login(instance)
+        response = instance.post(
+            "/analyses", headers=headers,
+            json={"commit_sha": SHA, "environment": "training", "explanation_mode": "local_llm"},
+        )
+    assert seen == {"model": "phi3:latest", "port": 11434, "timeout": 180}
+    assert response.json()["recommendation"]["llm_status"] == "available"
+    assert response.json()["recommendation"]["llm_explanation"] == "CI facts explained"
 
 
 def test_analysis_rolls_back_if_audit_unavailable(client, settings):

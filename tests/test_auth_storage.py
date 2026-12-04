@@ -1,4 +1,5 @@
 import sqlite3
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -149,3 +150,12 @@ def test_configuration_rejects_missing_or_ambiguous_checks(monkeypatch, tmp_path
     monkeypatch.setenv("GK_REQUIRED_CHECKS", '[{"name":"tests","kind":"check_run"}]')
     with pytest.raises(ValueError, match="source_id"):
         Settings.from_env()
+    monkeypatch.setenv("GK_REQUIRED_CHECKS", '[{"name":"tests","kind":"check_run","source_id":1}]')
+    monkeypatch.setenv("GK_LLM_TIMEOUT", "180")
+    assert Settings.from_env().llm_timeout == 180
+
+
+@pytest.mark.parametrize("timeout", [0, -1, 601, float("nan")])
+def test_configuration_rejects_invalid_llm_timeout(settings, timeout):
+    with pytest.raises(ValueError, match="GK_LLM_TIMEOUT"):
+        replace(settings, llm_timeout=timeout)

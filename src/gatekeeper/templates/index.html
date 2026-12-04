@@ -21,40 +21,50 @@
   </form>
   <p id="message" role="status" aria-live="polite"></p>
   <p><a href="/audit/view">Журнал действий</a></p>
+  <p><a href="/capabilities/view">Уровни возможностей и разбор операций</a></p>
   <script>
     const message = document.getElementById("message");
     const loginForm = document.getElementById("login-form");
     loginForm.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const response = await fetch("/session", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({name: loginForm.elements.name.value, password: loginForm.elements.password.value})
-      });
-      loginForm.elements.password.value = "";
-      const result = await response.json();
-      if (!response.ok) { message.textContent = result.detail; return; }
-      sessionStorage.setItem("gatekeeper_csrf", result.csrf_token);
-      message.textContent = "Вход выполнен.";
+      try {
+        const response = await fetch("/session", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({name: loginForm.elements.name.value, password: loginForm.elements.password.value})
+        });
+        loginForm.elements.password.value = "";
+        const result = await response.json();
+        if (!response.ok) { message.textContent = result.detail; return; }
+        sessionStorage.setItem("gatekeeper_csrf", result.csrf_token);
+        message.textContent = "Вход выполнен.";
+      } catch {
+        loginForm.elements.password.value = "";
+        message.textContent = "Не удалось получить ответ при входе.";
+      }
     });
     const analysisForm = document.getElementById("analysis-form");
     analysisForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       const csrf = sessionStorage.getItem("gatekeeper_csrf");
       if (!csrf) { message.textContent = "Сначала войдите как оператор."; return; }
-      const response = await fetch("/analyses", {
-        method: "POST",
-        headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
-        body: JSON.stringify({
-          commit_sha: analysisForm.elements.sha.value,
-          environment: {{ environment | tojson }},
-          action: analysisForm.elements.action.value,
-          explanation_mode: analysisForm.elements.local_llm.checked ? "local_llm" : "deterministic"
-        })
-      });
-      const result = await response.json();
-      if (!response.ok) { message.textContent = JSON.stringify(result.detail); return; }
-      window.location.assign("/recommendations/" + result.recommendation_id + "/view");
+      try {
+        const response = await fetch("/analyses", {
+          method: "POST",
+          headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
+          body: JSON.stringify({
+            commit_sha: analysisForm.elements.sha.value,
+            environment: {{ environment | tojson }},
+            action: analysisForm.elements.action.value,
+            explanation_mode: analysisForm.elements.local_llm.checked ? "local_llm" : "deterministic"
+          })
+        });
+        const result = await response.json();
+        if (!response.ok) { message.textContent = JSON.stringify(result.detail); return; }
+        window.location.assign("/recommendations/" + result.recommendation_id + "/view");
+      } catch {
+        message.textContent = "Не удалось получить ответ. Проверьте журнал перед повтором анализа.";
+      }
     });
   </script>
 </body>

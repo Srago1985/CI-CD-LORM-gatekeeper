@@ -100,7 +100,20 @@ def test_changed_required_checks_demote_and_invalidate_old_policy(client, settin
 
 
 def test_promotion_requires_new_history_and_human_review(client, settings):
+    settings = replace(settings, promotion_min_count=2, promotion_min_period_seconds=60)
+    client.app.state.storage.initialize(settings)
     headers = login(client)
+    baseline = client.post(
+        "/analyses", headers=headers, json={"commit_sha": SHA, "environment": "training"},
+    ).json()
+    assert client.post(
+        "/sandbox/initialize", headers=headers,
+        json={
+            "recommendation_id": baseline["recommendation_id"], "commit_sha": SHA,
+            "environment": "training", "snapshot_fingerprint": baseline["snapshot"]["fingerprint"],
+            "acknowledged": True,
+        },
+    ).status_code == 200
     session_hash = token_hash(client.cookies["gatekeeper_session"])
     ids = []
     for _ in range(2):
@@ -146,3 +159,38 @@ def test_promotion_requires_new_history_and_human_review(client, settings):
         assert db.execute(
             "SELECT COUNT(*) FROM audit_events WHERE type = 'capability_promoted'"
         ).fetchone()[0] == 1
+
+
+def test_promotion_policy_change_demotes_and_old_policy_cannot_promote(client, settings):
+    settings = replace(settings, promotion_min_count=2, promotion_min_period_seconds=60)
+    storage = client.app.state.storage
+    storage.initialize(settings)
+    with sqlite3.connect(settings.database) as db:
+        db.execute("UPDATE capabilities SET current_level = 4 WHERE action = 'deploy'")
+    storage.initialize(replace(settings, promotion_min_count=3))
+    with sqlite3.connect(settings.database) as db:
+        assert db.execute("SELECT current_level FROM capabilities WHERE action = 'deploy'").fetchone()[0] == 3
+    with pytest.raises(DecisionConflict, match="policy"):
+        storage.promote_capability(
+            action="deploy", actor="operator", session_hash="invalid", reviewed_ids=[1],
+            min_count=2, min_period_seconds=60, reason="Review", confirmations={
+                "diagnoses": True, "risks": True, "approval": True, "bounds": True, "rollback": True,
+            },
+        )
+
+
+def test_promotion_api_requires_session_csrf_and_configured_policy(client):
+    payload = {
+        "reviewed_ids": [1], "reason": "Human review", "confirmations": {
+            "diagnoses": True, "risks": True, "approval": True, "bounds": True, "rollback": True,
+        },
+    }
+    assert client.get("/capabilities").status_code == 401
+    assert client.post("/capabilities/deploy/promotion", json=payload).status_code == 401
+    headers = login(client)
+    assert client.post("/capabilities/deploy/promotion", json=payload).status_code == 403
+    assert client.post("/capabilities/deploy/promotion", headers=headers, json=payload).status_code == 503
+    assert client.post(
+        "/capabilities/deploy/promotion", headers=headers,
+        json={**payload, "confirmations": {**payload["confirmations"], "rollback": False}},
+    ).status_code == 422

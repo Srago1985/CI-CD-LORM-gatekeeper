@@ -25,7 +25,7 @@
   <p>Альтернатива: {{ analysis.recommendation.alternative }}</p>
   <p>Рекомендация не является разрешением на действие.</p>
   {% if analysis.recommendation.subject_action == "rollback" %}
-  <p>Цель отката выбрана оператором; её пригодность необходимо проверить до исполнения.</p>
+  <p>Цель отката должна совпадать с непосредственно предыдущим проверенным локальным состоянием.</p>
   {% endif %}
   <p>Неатомарность: GitHub может измениться между проверкой и действием.</p>
   <form id="decision-form">
@@ -34,10 +34,24 @@
     <button type="submit" value="rejected">Отклонить</button>
   </form>
   <p id="decision-result" role="status" aria-live="polite"></p>
-  <p>Исполнение пока отключено до завершения защит L4.</p>
+  {% if analysis.recommendation.subject_action != "rollback" and analysis.recommendation.action == "deploy" %}
+  <form id="baseline-form">
+    <label><input type="checkbox" required> Подтверждаю начальный SHA и снимок CI для учебного симулятора.</label>
+    <button type="submit">Установить начальное состояние</button>
+  </form>
+  <p id="baseline-result" role="status" aria-live="polite"></p>
+  {% endif %}
+  <form id="execution-form" hidden>
+    <label><input type="checkbox" required> Выполнить отдельно одобренное действие только в локальном симуляторе.</label>
+    <button type="submit">Выполнить локально</button>
+  </form>
+  <p id="execution-result" role="status" aria-live="polite"></p>
   <script>
     const form = document.getElementById("decision-form");
     const result = document.getElementById("decision-result");
+    const executionForm = document.getElementById("execution-form");
+    const executionResult = document.getElementById("execution-result");
+    let approvalId = null;
     const context = {{ {
       "action": analysis.recommendation.subject_action | default("deploy"),
       "commit_sha": analysis.snapshot.commit_sha,
@@ -48,17 +62,75 @@
       event.preventDefault();
       const csrf = sessionStorage.getItem("gatekeeper_csrf");
       if (!csrf) { result.textContent = "Войдите как оператор на главной странице."; return; }
-      const response = await fetch("/recommendations/{{ analysis.recommendation_id }}/decision", {
-        method: "POST",
-        headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
-        body: JSON.stringify({...context, decision: event.submitter.value, acknowledged: true})
-      });
-      const body = await response.json();
-      result.textContent = response.ok ? "Решение записано: " + body.decision : JSON.stringify(body.detail);
-      if (response.ok) {
-        form.querySelectorAll("button").forEach((button) => { button.disabled = true; });
+      try {
+        const response = await fetch("/recommendations/{{ analysis.recommendation_id }}/decision", {
+          method: "POST",
+          headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
+          body: JSON.stringify({...context, decision: event.submitter.value, acknowledged: true})
+        });
+        const body = await response.json();
+        result.textContent = response.ok ? "Решение записано: " + body.decision : JSON.stringify(body.detail);
+        if (response.ok) {
+          form.querySelectorAll("button").forEach((button) => { button.disabled = true; });
+          if (body.decision === "approved") { approvalId = body.id; executionForm.hidden = false; }
+        }
+      } catch {
+        result.textContent = "Не удалось получить ответ. Проверьте сохранённое решение и журнал перед повтором.";
       }
     });
+    const baselineForm = document.getElementById("baseline-form");
+    if (baselineForm) baselineForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const csrf = sessionStorage.getItem("gatekeeper_csrf");
+      if (!csrf) { document.getElementById("baseline-result").textContent = "Сначала войдите."; return; }
+      try {
+        const response = await fetch("/sandbox/initialize", {
+          method: "POST",
+          headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
+          body: JSON.stringify({
+            recommendation_id: {{ analysis.recommendation_id }}, commit_sha: context.commit_sha,
+            environment: context.environment, snapshot_fingerprint: context.snapshot_fingerprint, acknowledged: true
+          })
+        });
+        const body = await response.json();
+        document.getElementById("baseline-result").textContent = response.ok
+          ? "Начальная точка сохранена. Старые одобрения и уровни сброшены."
+          : JSON.stringify(body.detail);
+      } catch {
+        document.getElementById("baseline-result").textContent =
+          "Не удалось получить ответ. Проверьте журнал перед повтором.";
+      }
+    });
+    executionForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const csrf = sessionStorage.getItem("gatekeeper_csrf");
+      if (!csrf || approvalId === null) { executionResult.textContent = "Требуется вход и действующее одобрение."; return; }
+      executionForm.hidden = true;
+      try {
+        const response = await fetch("/executions", {
+          method: "POST", headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
+          body: JSON.stringify({approval_id: approvalId})
+        });
+        const body = await response.json();
+        executionResult.textContent = response.ok
+          ? "Операция № " + body.id + ": " + body.state + (body.outcome ? "; " + body.outcome : "")
+          : JSON.stringify(body.detail) + " Проверьте журнал перед повтором.";
+      } catch {
+        executionResult.textContent = "Ответ не получен; результат неизвестен. Проверьте журнал перед повтором.";
+      }
+    });
+    fetch("/recommendations/{{ analysis.recommendation_id }}/decision").then(async (response) => {
+      if (!response.ok) { result.textContent = "Не удалось получить решение."; return; }
+      const decision = await response.json();
+      if (decision) {
+        result.textContent = "Решение записано: " + decision.decision;
+        form.querySelectorAll("button").forEach((button) => { button.disabled = true; });
+        if (decision.decision === "approved" && !decision.consumed) {
+          approvalId = decision.id;
+          executionForm.hidden = false;
+        }
+      }
+    }).catch(() => { result.textContent = "Не удалось получить решение."; });
   </script>
 </body>
 </html>

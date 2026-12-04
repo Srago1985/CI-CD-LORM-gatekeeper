@@ -37,7 +37,7 @@ def test_decision_requires_session_csrf_and_exact_context(client):
     assert client.post(url, headers=headers, json={**body, "acknowledged": False}).status_code == 422
 
 
-def test_decision_is_recorded_once_and_execution_stays_closed(client):
+def test_decision_is_recorded_once_and_execution_is_blocked_at_l3(client):
     headers = login(client)
     result = analysis(client, headers)
     url = f"/recommendations/{result['recommendation_id']}/decision"
@@ -48,9 +48,13 @@ def test_decision_is_recorded_once_and_execution_stays_closed(client):
     approved = client.post(url, headers=headers, json=body)
     assert approved.status_code == 200
     assert approved.json()["decision"] == "approved"
+    stored = client.get(url)
+    assert stored.status_code == 200
+    assert stored.json()["id"] == approved.json()["id"]
+    assert stored.json()["consumed"] == 0
     assert client.post(url, headers=headers, json=body).status_code == 409
     execution = client.post("/executions", headers=headers, json={"approval_id": approved.json()["id"]})
-    assert execution.status_code == 503
+    assert execution.status_code == 409
 
 
 def test_delay_cannot_be_approved_for_deployment(client):
@@ -100,7 +104,7 @@ def test_rollback_requires_its_own_recommendation_and_approval(client, settings)
     approval = client.post(url, headers=headers, json={**decision_body(rollback), "action": "rollback"})
     assert approval.status_code == 200
     assert approval.json()["action"] == "rollback"
-    assert client.post("/executions", headers=headers, json={"approval_id": approval.json()["id"]}).status_code == 503
+    assert client.post("/executions", headers=headers, json={"approval_id": approval.json()["id"]}).status_code == 409
     assert deploy["recommendation_id"] != rollback["recommendation_id"]
     html = client.get(f"/recommendations/{rollback['recommendation_id']}/view")
     assert '"action": "rollback"' in html.text

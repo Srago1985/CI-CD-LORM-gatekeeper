@@ -14,7 +14,9 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from gatekeeper.auth import SESSION_SECONDS, current_operator, login, require_csrf, token_hash
 from gatekeeper.analysis import LocalExplainer, explain_locally, recommend
+from gatekeeper.authorization import AuthorizationDenied
 from gatekeeper.config import Settings
+from gatekeeper.execution import execute_local
 from gatekeeper.github_client import GitHubClient, GitHubObserver, GitHubUnavailable, Observation, Snapshot
 from gatekeeper.storage import DecisionConflict, Storage
 
@@ -50,11 +52,39 @@ class ExecutionRequest(BaseModel):
     approval_id: int = Field(gt=0)
 
 
+class BaselineRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    recommendation_id: int = Field(gt=0)
+    commit_sha: str = Field(pattern=r"^[0-9a-f]{40}$", min_length=40, max_length=40)
+    environment: str
+    snapshot_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
+    acknowledged: Literal[True]
+
+
 class ResolveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str = Field(min_length=1, max_length=500)
     acknowledged: Literal[True]
+
+
+class PromotionConfirmations(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    diagnoses: Literal[True]
+    risks: Literal[True]
+    approval: Literal[True]
+    bounds: Literal[True]
+    rollback: Literal[True]
+
+
+class PromotionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reviewed_ids: list[int] = Field(min_length=1)
+    reason: str = Field(min_length=1, max_length=500)
+    confirmations: PromotionConfirmations
 
 
 def create_app(settings: Settings | None = None, *, github: GitHubObserver | None = None) -> FastAPI:
@@ -71,7 +101,10 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
             )
         app.state.github = github if github is not None else owned_github
         owned_llm = (
-            LocalExplainer(app.state.settings.llm_model, port=app.state.settings.llm_port)
+            LocalExplainer(
+                app.state.settings.llm_model, port=app.state.settings.llm_port,
+                timeout=app.state.settings.llm_timeout,
+            )
             if app.state.settings.llm_model else None
         )
         app.state.llm = owned_llm
@@ -206,11 +239,48 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
         except PermissionError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
 
+    @app.get("/recommendations/{recommendation_id}/decision")
+    def get_decision(recommendation_id: int, request: Request):
+        current_operator(request)
+        if request.app.state.storage.get_analysis(recommendation_id) is None:
+            raise HTTPException(status_code=404, detail="Recommendation not found")
+        return request.app.state.storage.get_decision(recommendation_id)
+
     @app.post("/executions")
-    def disabled_execution(payload: ExecutionRequest, request: Request):
+    def execute(payload: ExecutionRequest, request: Request):
         operator = current_operator(request)
         require_csrf(request, operator)
-        raise HTTPException(status_code=503, detail="Execution disabled until trust safeguards are complete")
+        try:
+            return execute_local(
+                request.app.state.storage, request.app.state.github, request.app.state.settings,
+                payload.approval_id, operator["name"], token_hash(request.cookies["gatekeeper_session"]),
+            )
+        except GitHubUnavailable as exc:
+            raise HTTPException(status_code=503, detail="GitHub CI unavailable") from exc
+        except AuthorizationDenied as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except DecisionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/sandbox/initialize")
+    def initialize_sandbox(payload: BaselineRequest, request: Request):
+        operator = current_operator(request)
+        require_csrf(request, operator)
+        try:
+            snapshot = request.app.state.github.observe(payload.commit_sha, request.app.state.settings.required_checks)
+            return request.app.state.storage.initialize_sandbox(
+                payload.recommendation_id, operator["name"], token_hash(request.cookies["gatekeeper_session"]),
+                snapshot, commit_sha=payload.commit_sha, environment=payload.environment,
+                fingerprint=payload.snapshot_fingerprint,
+            )
+        except GitHubUnavailable as exc:
+            raise HTTPException(status_code=503, detail="GitHub CI unavailable") from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DecisionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
 
     @app.get("/executions/{execution_id}")
     def get_execution(execution_id: int, request: Request):
@@ -236,6 +306,40 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
             raise HTTPException(status_code=401, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/capabilities")
+    def capabilities(request: Request):
+        current_operator(request)
+        settings = request.app.state.settings
+        return {
+            "capabilities": request.app.state.storage.list_capabilities(),
+            "promotion_min_count": settings.promotion_min_count,
+            "promotion_min_period_seconds": settings.promotion_min_period_seconds,
+        }
+
+    @app.get("/capabilities/view")
+    def capabilities_view(request: Request):
+        current_operator(request)
+        return templates.TemplateResponse(request=request, name="capability.html", context={})
+
+    @app.post("/capabilities/{action}/promotion")
+    def promote(action: Literal["deploy", "rollback"], payload: PromotionRequest, request: Request):
+        operator = current_operator(request)
+        require_csrf(request, operator)
+        settings = request.app.state.settings
+        if settings.promotion_min_count is None or settings.promotion_min_period_seconds is None:
+            raise HTTPException(status_code=503, detail="Promotion thresholds are not configured")
+        try:
+            return request.app.state.storage.promote_capability(
+                action=action, actor=operator["name"], session_hash=token_hash(request.cookies["gatekeeper_session"]),
+                reviewed_ids=payload.reviewed_ids, min_count=settings.promotion_min_count,
+                min_period_seconds=settings.promotion_min_period_seconds, reason=payload.reason,
+                confirmations=payload.confirmations.model_dump(),
+            )
+        except DecisionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
 
     @app.get("/audit")
     def audit(request: Request, after_id: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=200)):

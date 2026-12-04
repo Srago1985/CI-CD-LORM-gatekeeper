@@ -18,6 +18,7 @@ class Settings:
     github_timeout: float = 10.0
     llm_model: str | None = None
     llm_port: int = 11434
+    llm_timeout: float = 30.0
     workflow_ref: str | None = None
     workflow_sha: str | None = None
     initial_sha: str | None = None
@@ -40,6 +41,8 @@ class Settings:
             raise ValueError("GK_LLM_MODEL is invalid")
         if not 1 <= self.llm_port <= 65535:
             raise ValueError("GK_LLM_PORT is invalid")
+        if not 0 < self.llm_timeout <= 600:
+            raise ValueError("GK_LLM_TIMEOUT must be between 0 and 600 seconds")
         if (self.workflow_ref is None) != (self.workflow_sha is None):
             raise ValueError("GK_WORKFLOW_REF and GK_WORKFLOW_SHA must be configured together")
         if self.workflow_ref is not None and (
@@ -102,6 +105,7 @@ class Settings:
             github_timeout=float(os.environ.get("GK_GITHUB_TIMEOUT", "10")),
             llm_model=os.environ.get("GK_LLM_MODEL") or None,
             llm_port=int(os.environ.get("GK_LLM_PORT", "11434")),
+            llm_timeout=float(os.environ.get("GK_LLM_TIMEOUT", "30")),
             workflow_ref=os.environ.get("GK_WORKFLOW_REF") or None,
             workflow_sha=os.environ.get("GK_WORKFLOW_SHA") or None,
             initial_sha=os.environ.get("GK_INITIAL_SHA") or None,
