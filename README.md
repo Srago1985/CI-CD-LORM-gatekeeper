@@ -47,13 +47,23 @@ GitHub и SQLite не образуют общую транзакцию: изме
 
 ## Установка и проверка
 
-Требуется Python 3.11 или новее. Из корня проекта в PowerShell:
+Требуются Python 3.11 или новее и Node.js (для сборки интерфейса).
+Интерфейс — одностраничное приложение React + TypeScript в каталоге
+`frontend/`; собранные файлы попадают в `src/gatekeeper/static/` и не
+хранятся в репозитории. Из корня проекта в PowerShell:
 
 ```powershell
+cd frontend
+npm ci
+npm run build
+cd ..
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e '.[dev]'
 .\.venv\Scripts\python.exe -m pytest
 ```
+
+Без собранного фронтенда приложение не запустится и явно сообщит об этом.
+Проверка фронтенда: `npm run lint` в `frontend/`.
 
 Для запуска необходимо задать локальные переменные окружения:
 

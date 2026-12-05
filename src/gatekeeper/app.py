@@ -7,8 +7,8 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse
-from fastapi.templating import Jinja2Templates
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -121,8 +121,18 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
                 owned_llm.close()
 
     app = FastAPI(title="Training Release Gatekeeper", lifespan=lifespan)
-    templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"])
+
+    static_path = Path(__file__).parent / "static"
+    if not (static_path / "index.html").is_file() or not (static_path / "assets").is_dir():
+        raise RuntimeError(
+            "Built frontend is missing: run 'npm ci && npm run build' in the frontend directory"
+        )
+    app.mount(
+        "/assets",
+        StaticFiles(directory=static_path / "assets"),
+        name="static-assets",
+    )
 
     @app.middleware("http")
     async def local_requests_only(request: Request, call_next):
@@ -144,14 +154,18 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
         return JSONResponse(status_code=503, content={"detail": "Storage or audit unavailable"})
 
     @app.get("/")
-    def home(request: Request):
-        return templates.TemplateResponse(
-            request=request, name="index.html",
-            context={
-                "repository": request.app.state.settings.repository,
-                "environment": request.app.state.settings.environment,
-            },
-        )
+    def home():
+        return FileResponse(static_path / "index.html")
+
+    @app.get("/ui-context")
+    def ui_context(request: Request):
+        # Та же информация, что была на публичной главной странице шаблонов.
+        app_settings = request.app.state.settings
+        return {
+            "repository": app_settings.repository,
+            "environment": app_settings.environment,
+            "workflow_dispatch_enabled": app_settings.workflow_dispatch_enabled,
+        }
 
     @app.post("/session")
     def create_session(credentials: LoginRequest, request: Request, response: Response):
@@ -217,15 +231,9 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
         return result
 
     @app.get("/recommendations/{recommendation_id}/view")
-    def view_recommendation(recommendation_id: int, request: Request):
-        current_operator(request)
-        result = request.app.state.storage.get_analysis(recommendation_id)
-        if result is None:
-            raise HTTPException(status_code=404, detail="Recommendation not found")
-        return templates.TemplateResponse(
-            request=request, name="recommendation.html",
-            context={"analysis": result, "workflow_dispatch_enabled": request.app.state.settings.workflow_dispatch_enabled},
-        )
+    def view_recommendation(recommendation_id: int):
+        # SPA-оболочка доступна без сессии; данные защищены на JSON-маршрутах.
+        return FileResponse(static_path / "index.html")
 
     @app.post("/recommendations/{recommendation_id}/decision")
     def decide(recommendation_id: int, payload: DecisionRequest, request: Request):
@@ -334,12 +342,8 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
         }
 
     @app.get("/capabilities/view")
-    def capabilities_view(request: Request):
-        current_operator(request)
-        return templates.TemplateResponse(
-            request=request, name="capability.html",
-            context={"workflow_dispatch_enabled": request.app.state.settings.workflow_dispatch_enabled},
-        )
+    def capabilities_view():
+        return FileResponse(static_path / "index.html")
 
     @app.post("/capabilities/{action}/promotion")
     def promote(action: Literal["deploy", "rollback"], payload: PromotionRequest, request: Request):
@@ -366,10 +370,16 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
         return request.app.state.storage.list_audit(after_id, limit)
 
     @app.get("/audit/view")
-    def audit_view(request: Request, after_id: int = Query(default=0, ge=0)):
-        current_operator(request)
-        page = request.app.state.storage.list_audit(after_id, 100)
-        return templates.TemplateResponse(request=request, name="audit.html", context=page)
+    def audit_view():
+        return FileResponse(static_path / "index.html")
+
+    @app.get("/{path:path}")
+    async def spa_fallback(path: str):
+        # Файлы из корня собранного фронтенда (favicon и т.п.) без обхода путей.
+        candidate = (static_path / path).resolve()
+        if candidate.parent == static_path.resolve() and candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(static_path / "index.html")
 
     return app
 

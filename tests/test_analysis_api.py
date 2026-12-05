@@ -55,6 +55,27 @@ def test_analysis_requires_auth_csrf_and_matching_environment(client):
     ).status_code == 422
 
 
+def test_spa_shell_is_served_without_session_and_data_stays_protected(client):
+    for path in ("/", "/recommendations/1/view", "/capabilities/view", "/audit/view", "/unknown/spa/route"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        assert "/assets/" in response.text
+    assert client.get("/recommendations/1").status_code == 401
+    assert client.get("/capabilities").status_code == 401
+    assert client.get("/audit").status_code == 401
+
+
+def test_ui_context_exposes_only_public_configuration(client, settings):
+    body = client.get("/ui-context").json()
+    assert body == {
+        "repository": settings.repository,
+        "environment": settings.environment,
+        "workflow_dispatch_enabled": settings.workflow_dispatch_enabled,
+    }
+    assert "token" not in str(body).lower()
+
+
 def test_analysis_and_recommendation_are_persisted_with_evidence(client, settings):
     headers = login(client)
     response = client.post(
@@ -68,11 +89,10 @@ def test_analysis_and_recommendation_are_persisted_with_evidence(client, setting
     read = client.get(f"/recommendations/{body['recommendation_id']}")
     assert read.status_code == 200
     assert read.json() == body
-    html = client.get(f"/recommendations/{body['recommendation_id']}/view")
-    assert html.status_code == 200
-    assert SHA in html.text
-    assert "Ничего не делать" in html.text
-    assert body["snapshot"]["fingerprint"] in html.text
+    view = client.get(f"/recommendations/{body['recommendation_id']}/view")
+    assert view.status_code == 200
+    assert read.json()["snapshot"]["commit_sha"] == SHA
+    assert read.json()["snapshot"]["fingerprint"] == body["snapshot"]["fingerprint"]
     with sqlite3.connect(settings.database) as db:
         assert db.execute("SELECT COUNT(*) FROM observation_snapshots").fetchone()[0] == 1
         assert db.execute(

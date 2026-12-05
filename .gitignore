@@ -25,3 +25,6 @@ build/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Артефакт сборки фронтенда (frontend/: npm run build)
+src/gatekeeper/static/

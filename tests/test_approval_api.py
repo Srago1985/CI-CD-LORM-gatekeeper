@@ -42,9 +42,9 @@ def test_decision_is_recorded_once_and_execution_is_blocked_at_l3(client):
     result = analysis(client, headers)
     url = f"/recommendations/{result['recommendation_id']}/decision"
     body = decision_body(result)
-    html = client.get(f"/recommendations/{result['recommendation_id']}/view")
-    assert 'id="decision-form"' in html.text
-    assert "Неатомарность" in html.text
+    read = client.get(f"/recommendations/{result['recommendation_id']}")
+    assert read.status_code == 200
+    assert read.json()["recommendation"]["subject_action"] == "deploy"
     approved = client.post(url, headers=headers, json=body)
     assert approved.status_code == 200
     assert approved.json()["decision"] == "approved"
@@ -106,8 +106,9 @@ def test_rollback_requires_its_own_recommendation_and_approval(client, settings)
     assert approval.json()["action"] == "rollback"
     assert client.post("/executions", headers=headers, json={"approval_id": approval.json()["id"]}).status_code == 409
     assert deploy["recommendation_id"] != rollback["recommendation_id"]
-    html = client.get(f"/recommendations/{rollback['recommendation_id']}/view")
-    assert '"action": "rollback"' in html.text
+    read = client.get(f"/recommendations/{rollback['recommendation_id']}")
+    assert read.status_code == 200
+    assert read.json()["recommendation"]["action"] == "rollback"
 
 
 def test_unavailable_rollback_cannot_be_approved(client):
