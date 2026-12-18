@@ -7,7 +7,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from gatekeeper.app import create_app
+from gatekeeper.auth import token_hash
+from gatekeeper.authorization import AuthorizationDenied
 from gatekeeper.github_client import DispatchUnknown, GitHubUnavailable
+from gatekeeper.storage import DecisionConflict
 from tests.test_analysis_api import FakeGitHub
 from tests.test_auth_storage import settings
 from tests.test_approval_api import decision_body
@@ -352,16 +355,123 @@ def test_workflow_deploy_detects_ci_changes_before_and_after_local_action(workfl
         assert db.execute("SELECT deployed_sha FROM sandbox").fetchone()[0] == expected
 
 
-def test_workflow_recording_failure_keeps_operation_unresolved(workflow_setup):
+def reject_audit(settings, *events):
+    with sqlite3.connect(settings.database) as db:
+        for event in events:
+            db.execute(
+                f"CREATE TRIGGER reject_{event} BEFORE INSERT ON audit_events "
+                f"WHEN NEW.type = '{event}' BEGIN SELECT RAISE(ABORT, 'no audit'); END"
+            )
+
+
+def execution_row(settings):
+    with sqlite3.connect(settings.database) as db:
+        return {
+            "state": db.execute("SELECT state FROM executions").fetchone()[0],
+            "outcome": db.execute("SELECT outcome FROM executions").fetchone()[0],
+            "level": db.execute("SELECT current_level FROM capabilities WHERE action = 'deploy'").fetchone()[0],
+            "sandbox": db.execute("SELECT deployed_sha, health_status FROM sandbox").fetchone(),
+            "incidents": db.execute(
+                "SELECT COUNT(*) FROM audit_events WHERE type = 'execution_incident'"
+            ).fetchone()[0],
+        }
+
+
+@pytest.mark.parametrize(("event", "sandbox"), [
+    ("dispatch_accepted", (BASELINE, "healthy")),
+    ("workflow_verified", (BASELINE, "healthy")),
+    ("local_sandbox_applied", (BASELINE, "healthy")),
+    ("local_sandbox_verified", (TARGET, "unverified")),
+])
+def test_workflow_storage_failure_after_dispatch_is_incident_and_demotes(workflow_setup, event, sandbox):
     client, settings, github, headers = workflow_setup
     promote(client, settings, headers, "deploy")
     approval = approve(client, headers)
-    with sqlite3.connect(settings.database) as db:
-        db.execute(
-            "CREATE TRIGGER reject_workflow_audit BEFORE INSERT ON audit_events "
-            "WHEN NEW.type = 'workflow_verified' BEGIN SELECT RAISE(ABORT, 'no audit'); END"
-        )
+    reject_audit(settings, event)
+    response = client.post("/executions", headers=headers, json=workflow_body(approval))
+    assert response.status_code == 200
+    assert response.json()["state"] == "incident"
+    assert github.dispatches == 1
+    row = execution_row(settings)
+    assert row["state"] == "incident"
+    assert row["level"] == 3
+    assert row["sandbox"] == sandbox
+    assert row["incidents"] == 1
+    if event == "dispatch_accepted":
+        assert "123" in row["outcome"]
+    assert client.post("/executions", headers=headers, json=workflow_body(approval)).status_code == 409
+    assert github.dispatches == 1
+
+
+def test_workflow_run_recording_denied_after_dispatch_is_incident(workflow_setup, monkeypatch):
+    client, settings, github, headers = workflow_setup
+    promote(client, settings, headers, "deploy")
+    approval = approve(client, headers)
+    storage = client.app.state.storage
+
+    def deny(execution_id, run_id):
+        raise AuthorizationDenied("Execution is not awaiting a dispatch result")
+
+    monkeypatch.setattr(storage, "record_dispatch_run", deny)
+    response = client.post("/executions", headers=headers, json=workflow_body(approval))
+    assert response.status_code == 200
+    assert response.json()["state"] == "incident"
+    row = execution_row(settings)
+    assert row["level"] == 3
+    assert "123" in row["outcome"] and "not awaiting" in row["outcome"]
+    assert row["sandbox"] == (BASELINE, "healthy")
+
+
+def test_workflow_verification_conflict_after_local_action_is_incident(workflow_setup, monkeypatch):
+    client, settings, github, headers = workflow_setup
+    promote(client, settings, headers, "deploy")
+    approval = approve(client, headers)
+    storage = client.app.state.storage
+
+    def conflict(*args, **kwargs):
+        raise DecisionConflict("Execution is not an applied local operation")
+
+    monkeypatch.setattr(storage, "verify_local_sandbox", conflict)
+    response = client.post("/executions", headers=headers, json=workflow_body(approval))
+    assert response.status_code == 200
+    assert response.json()["state"] == "incident"
+    row = execution_row(settings)
+    assert row["level"] == 3
+    assert row["sandbox"] == (TARGET, "unverified")
+
+
+def test_workflow_closed_by_review_during_run_is_not_reported_as_conflict(workflow_setup):
+    client, settings, github, headers = workflow_setup
+    promote(client, settings, headers, "deploy")
+    approval = approve(client, headers)
+    storage = client.app.state.storage
+    session_hash = token_hash(client.cookies["gatekeeper_session"])
+    github.outcome = "failed"
+    poll = github.workflow_run
+
+    def reviewed_during_run(run_id):
+        if github.polls == 0:
+            storage.resolve_execution(github.operation_id, "operator", session_hash, "Stopped by operator")
+        return poll(run_id)
+
+    github.workflow_run = reviewed_during_run
+    response = client.post("/executions", headers=headers, json=workflow_body(approval))
+    assert response.status_code == 200
+    assert response.json()["state"] == "reviewed"
+    row = execution_row(settings)
+    assert row["level"] == 3
+    assert row["incidents"] == 0
+    assert row["sandbox"] == (BASELINE, "healthy")
+
+
+def test_workflow_incident_recording_failure_keeps_operation_unresolved(workflow_setup):
+    client, settings, github, headers = workflow_setup
+    promote(client, settings, headers, "deploy")
+    approval = approve(client, headers)
+    reject_audit(settings, "workflow_verified", "execution_incident")
     assert client.post("/executions", headers=headers, json=workflow_body(approval)).status_code == 503
-    with sqlite3.connect(settings.database) as db:
-        assert db.execute("SELECT state FROM executions").fetchone()[0] == "running"
-        assert db.execute("SELECT deployed_sha FROM sandbox").fetchone()[0] == BASELINE
+    row = execution_row(settings)
+    assert row["state"] == "running"
+    assert row["sandbox"] == (BASELINE, "healthy")
+    assert client.post("/executions", headers=headers, json=workflow_body(approval)).status_code == 409
+    assert github.dispatches == 1

@@ -1,9 +1,12 @@
+import sqlite3
 import time
 
 from gatekeeper.authorization import AuthorizationDenied
 from gatekeeper.config import Settings
 from gatekeeper.github_client import DispatchUnknown, GitHubObserver, GitHubUnavailable, GitHubWorkflowObserver
-from gatekeeper.storage import Storage
+from gatekeeper.storage import DecisionConflict, Storage
+
+STORAGE_FAILURE_AFTER_DISPATCH = "Storage failure after workflow dispatch"
 
 
 class WorkflowFailed(RuntimeError):
@@ -91,6 +94,77 @@ def execute_local(
     return execution
 
 
+def _record_post_dispatch_incident(storage: Storage, execution_id: int, outcome: str, reason: str) -> None:
+    """Фиксирует инцидент и понижает уровень capability после запуска workflow.
+
+    Если операцию уже перевели в конечное состояние (например, оператор закрыл
+    её через review), DecisionConflict подавляется: повторно её не трогаем.
+    Сбой самой записи (sqlite3.Error) пробрасывается: операция остаётся
+    незавершённой и блокирует новые запуски до ручной проверки.
+    """
+    try:
+        storage.record_incident(execution_id, outcome, (reason.strip() or outcome)[:500])
+    except DecisionConflict:
+        pass
+
+
+def _run_dispatched_workflow(
+    storage: Storage, github: GitHubWorkflowObserver, settings: Settings,
+    approval: dict, execution_id: int, actor: str, session_hash: str,
+) -> None:
+    # Операция уже в состоянии dispatching: любой сбой с этого момента должен
+    # завершаться инцидентом с понижением уровня, а не оставлять её висеть.
+    commit_sha = approval["commit_sha"]
+    try:
+        run_id = github.dispatch("training-deploy.yml", settings.workflow_ref, commit_sha, execution_id)
+    except DispatchUnknown:
+        _record_post_dispatch_incident(
+            storage, execution_id, "dispatch_unknown", "Workflow dispatch result is unknown",
+        )
+        return
+    try:
+        storage.record_dispatch_run(execution_id, run_id)
+    except (AuthorizationDenied, ValueError, sqlite3.Error) as exc:
+        detail = STORAGE_FAILURE_AFTER_DISPATCH if isinstance(exc, sqlite3.Error) else str(exc)
+        _record_post_dispatch_incident(
+            storage, execution_id, "incident",
+            f"Workflow run {run_id!r} was dispatched but could not be recorded: {detail}",
+        )
+        return
+    try:
+        _wait_for_workflow(github, settings, run_id, execution_id, commit_sha)
+        snapshot = github.observe(commit_sha, settings.required_checks)
+        storage.mark_workflow_verified(execution_id, actor, session_hash, snapshot)
+        revision = storage.get_sandbox_revision(approval["environment"])
+        snapshot = github.observe(commit_sha, settings.required_checks)
+        storage.apply_workflow_sandbox(execution_id, actor, session_hash, snapshot, revision)
+    except WorkflowFailed as exc:
+        _record_post_dispatch_incident(storage, execution_id, "failed", str(exc))
+        return
+    except GitHubUnavailable as exc:
+        _record_post_dispatch_incident(storage, execution_id, "unverifiable", str(exc))
+        return
+    except (AuthorizationDenied, LookupError, DecisionConflict) as exc:
+        _record_post_dispatch_incident(storage, execution_id, "incident", str(exc))
+        return
+    except sqlite3.Error:
+        _record_post_dispatch_incident(storage, execution_id, "incident", STORAGE_FAILURE_AFTER_DISPATCH)
+        return
+    try:
+        snapshot = github.observe(commit_sha, settings.required_checks)
+    except GitHubUnavailable:
+        _record_post_dispatch_incident(
+            storage, execution_id, "unverifiable", "CI data unavailable after local action",
+        )
+        return
+    try:
+        storage.verify_local_sandbox(execution_id, actor, session_hash, snapshot, revision + 1)
+    except DecisionConflict as exc:
+        _record_post_dispatch_incident(storage, execution_id, "incident", str(exc))
+    except sqlite3.Error:
+        _record_post_dispatch_incident(storage, execution_id, "incident", STORAGE_FAILURE_AFTER_DISPATCH)
+
+
 def execute_workflow(
     storage: Storage, github: GitHubWorkflowObserver, settings: Settings,
     approval_id: int, actor: str, session_hash: str,
@@ -114,32 +188,7 @@ def execute_workflow(
     except AuthorizationDenied as exc:
         storage.block_reserved_execution(execution_id, str(exc))
     else:
-        try:
-            run_id = github.dispatch("training-deploy.yml", settings.workflow_ref, approval["commit_sha"], execution_id)
-        except DispatchUnknown:
-            storage.record_incident(execution_id, "dispatch_unknown", "Workflow dispatch result is unknown")
-        else:
-            storage.record_dispatch_run(execution_id, run_id)
-            try:
-                _wait_for_workflow(github, settings, run_id, execution_id, approval["commit_sha"])
-                snapshot = github.observe(approval["commit_sha"], settings.required_checks)
-                storage.mark_workflow_verified(execution_id, actor, session_hash, snapshot)
-                revision = storage.get_sandbox_revision(approval["environment"])
-                snapshot = github.observe(approval["commit_sha"], settings.required_checks)
-                storage.apply_workflow_sandbox(execution_id, actor, session_hash, snapshot, revision)
-            except WorkflowFailed as exc:
-                storage.record_incident(execution_id, "failed", str(exc))
-            except GitHubUnavailable as exc:
-                storage.record_incident(execution_id, "unverifiable", str(exc))
-            except (AuthorizationDenied, LookupError) as exc:
-                storage.record_incident(execution_id, "incident", str(exc))
-            else:
-                try:
-                    snapshot = github.observe(approval["commit_sha"], settings.required_checks)
-                except GitHubUnavailable:
-                    storage.record_incident(execution_id, "unverifiable", "CI data unavailable after local action")
-                else:
-                    storage.verify_local_sandbox(execution_id, actor, session_hash, snapshot, revision + 1)
+        _run_dispatched_workflow(storage, github, settings, approval, execution_id, actor, session_hash)
     execution = storage.get_execution(execution_id)
     if execution is None:
         raise RuntimeError("Execution disappeared after workflow processing")
