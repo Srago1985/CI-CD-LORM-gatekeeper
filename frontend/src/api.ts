@@ -1,7 +1,12 @@
 import type {
+  AgentArtifact,
+  AgentCapability,
+  AgentState,
+  AgentTask,
   Analysis,
   Capability,
   Decision,
+  UnresolvedExecution,
   Execution,
   PromotionResult,
   SandboxInit,
@@ -179,11 +184,16 @@ export async function resolveExecution(
   })
 }
 
-export async function getCapabilities(): Promise<{
+export interface CapabilitiesResponse {
   capabilities: Capability[]
   promotion_min_count: number | null
   promotion_min_period_seconds: number | null
-}> {
+  agent_capabilities?: AgentCapability[]
+  unresolved_executions?: UnresolvedExecution[]
+  promotion_dossiers?: Record<'deploy' | 'rollback', AgentArtifact[]>
+}
+
+export async function getCapabilities(): Promise<CapabilitiesResponse> {
   return json('/capabilities')
 }
 
@@ -245,4 +255,44 @@ export async function listAudit(
   limit: number,
 ): Promise<{ events: AuditEvent[]; next_after_id: number | null }> {
   return json(`/audit?after_id=${afterId}&limit=${limit}`)
+}
+
+const JSON_HEADERS = { 'Content-Type': 'application/json' }
+
+export async function getAgentState(): Promise<AgentState> {
+  return json<AgentState>('/agent')
+}
+
+export async function setAgentPaused(paused: boolean): Promise<{ paused: boolean; cancelled_tasks: number }> {
+  return json(paused ? '/agent/pause' : '/agent/resume', {
+    method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ acknowledged: true }),
+  })
+}
+
+export async function listAgentTasks(): Promise<{ tasks: AgentTask[] }> {
+  return json('/agent/tasks?limit=50')
+}
+
+export async function getAgentTask(taskId: number): Promise<AgentTask> {
+  return json<AgentTask>(`/agent/tasks/${taskId}`)
+}
+
+export async function requestAgentTask(
+  payload: { goal: 'promotion_dossier'; capability: 'deploy' | 'rollback' } | { goal: 'diagnose'; recommendation_id: number },
+): Promise<{ id: number; state: string }> {
+  return json('/agent/tasks', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(payload) })
+}
+
+export async function sendArtifactFeedback(
+  artifactId: number, feedback: 'confirmed' | 'wrong',
+): Promise<{ id: number; human_feedback: string }> {
+  return json(`/agent/artifacts/${artifactId}/feedback`, {
+    method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ feedback, acknowledged: true }),
+  })
+}
+
+export async function promoteAgentCapability(name: string, reason: string): Promise<{ name: string; current_level: number }> {
+  return json(`/agent/capabilities/${name}/promotion`, {
+    method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ reason, acknowledged: true }),
+  })
 }

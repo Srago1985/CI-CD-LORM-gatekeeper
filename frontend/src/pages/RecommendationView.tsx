@@ -1,8 +1,9 @@
 import { useState, useEffect } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
 import {
-  getAnalysis, getDecision, recordDecision, execute, initializeSandbox,
+  getAnalysis, getDecision, recordDecision, execute, initializeSandbox, requestAgentTask,
 } from '../api'
+import { AgentArtifacts } from '../components/AgentArtifacts'
 import type { Decision, Analysis } from '../types'
 import { useSession } from '../hooks/useSession'
 import { useUiContext } from '../hooks/useUiContext'
@@ -154,6 +155,9 @@ export function RecommendationView() {
           <span className="badge badge-other">Окружение: {snap.environment}</span>
           <span className="badge badge-other">Коммит: <code style={{ background: 'transparent', padding: 0 }}>{snap.commit_sha}</code></span>
           <span className="badge badge-other">Действие: {rec.subject_action}</span>
+          {analysis.origin === 'agent' && (
+            <span className="badge badge-other">создано агентом (задача №{analysis.agent_task_id})</span>
+          )}
         </div>
         <p className="help monospace">Отпечаток снимка: {snap.fingerprint}</p>
         <p className="help">Время получения: {snap.observed_at}</p>
@@ -183,6 +187,20 @@ export function RecommendationView() {
         )}
         <p className="help">Неатомарность: GitHub может измениться между проверкой и действием.</p>
       </section>
+
+      <AgentArtifacts artifacts={analysis.agent_artifacts ?? []} />
+      {isDelay && session && (analysis.agent_artifacts ?? []).every((item) => item.kind !== 'diagnosis') && (
+        <p>
+          <button className="btn btn-outline" onClick={async () => {
+            try {
+              const task = await requestAgentTask({ goal: 'diagnose', recommendation_id: id })
+              setMessage({ text: `Агент поставил задачу разбора №${task.id}; результат появится после обновления страницы.`, kind: 'success' })
+            } catch (err: any) {
+              setError(err.detail instanceof Object ? JSON.stringify(err.detail) : String(err.detail ?? err.message))
+            }
+          }}>Попросить агента разобрать падение</button>
+        </p>
+      )}
 
       <section className="card">
         <h2>Решение</h2>

@@ -31,7 +31,7 @@
 проверки цитат. Разрешены только job ID, встречавшиеся в снимках этой задачи.
 
 ### read_audit (read, observe ≥ L1)
-`{"action_id": str | null, "after_id": int, "limit": int ≤ 100}` → события журнала.
+`{"execution_id": int}` → события журнала этой операции (только операция — предмет задачи).
 
 ### find_dispatch_candidate (read, observe ≥ L1)
 `{"execution_id": int}` → кандидаты runs `workflow_dispatch` с подходящим run-name;

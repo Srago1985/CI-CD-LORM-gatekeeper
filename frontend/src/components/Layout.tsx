@@ -42,6 +42,7 @@ export function Layout({ children }: LayoutProps) {
             <>
               <Link to="/capabilities/view">Уровни</Link>
               <Link to="/audit/view">Журнал</Link>
+              <Link to="/agent/view">Агент</Link>
             </>
           )}
         </nav>

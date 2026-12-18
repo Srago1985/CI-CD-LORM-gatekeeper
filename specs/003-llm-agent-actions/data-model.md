@@ -12,8 +12,11 @@
 | `origin` | TEXT NOT NULL DEFAULT `'operator'` | `operator` \| `agent` |
 | `agent_task_id` | INTEGER NULL → `agent_tasks.id` | обязателен, если `origin = agent` |
 
-Уникальный частичный индекс для `origin = agent`: `(snapshot_id, action)` —
-идемпотентность US1 (отпечаток снимка уже определяет SHA и окружение).
+| `dedupe_key` | TEXT NULL | `<отпечаток снимка>:<действие>` для `origin = agent`, уникальный |
+
+Уникальный частичный индекс по `dedupe_key` — идемпотентность US1 (отпечаток снимка уже
+определяет SHA и окружение; каждый анализ сохраняет свой снимок, поэтому индекс по
+`snapshot_id` не подходит).
 
 ### audit_events
 
@@ -36,7 +39,7 @@
 | Поле | Тип | Правила |
 |---|---|---|
 | `id` | INTEGER PK | |
-| `trigger` | TEXT | `ci_completed` \| `execution_terminal` \| `operator_request` |
+| `trigger` | TEXT | `ci_completed` \| `execution_terminal` \| `operator_request` \| `agent_followup` |
 | `subject_type` | TEXT | `commit` \| `recommendation` \| `execution` \| `capability` |
 | `subject_ref` | TEXT | SHA / ID |
 | `goal` | TEXT | `analyze` \| `diagnose` \| `incident_review` \| `promotion_dossier` |
@@ -71,7 +74,7 @@
 |---|---|---|
 | `id` | INTEGER PK | |
 | `task_id` | INTEGER → `agent_tasks.id` | |
-| `kind` | TEXT | `diagnosis` \| `incident_draft` \| `promotion_dossier` |
+| `kind` | TEXT | `diagnosis` \| `incident_draft` \| `promotion_dossier` \| `rollback_proposal` |
 | `recommendation_id` | INTEGER NULL | для `diagnosis` |
 | `execution_id` | INTEGER NULL | для `incident_draft` |
 | `capability` | TEXT NULL | для `promotion_dossier` |

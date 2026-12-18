@@ -1,13 +1,14 @@
 import { useState, useEffect } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { getCapabilities, promoteCapability, resolveExecution } from '../api'
-import type { Capability } from '../types'
+import { getCapabilities, promoteCapability, requestAgentTask, resolveExecution } from '../api'
+import type { CapabilitiesResponse } from '../api'
+import { AgentArtifacts } from '../components/AgentArtifacts'
 import { useSession } from '../hooks/useSession'
 
 export function CapabilityView() {
   const { session, error: sessionError } = useSession()
   const navigate = useNavigate()
-  const [data, setData] = useState<{ capabilities: Capability[]; promotion_min_count: number | null; promotion_min_period_seconds: number | null } | null>(null)
+  const [data, setData] = useState<CapabilitiesResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [message, setMessage] = useState<{ text: string; kind: 'success' | 'error' } | null>(null)
@@ -145,6 +146,63 @@ export function CapabilityView() {
         </ul>
         <p className="help">{thresholdInfo}</p>
         <p><Link to="/audit/view">Изучить журнал рекомендаций и инцидентов</Link></p>
+      </section>
+
+      {data.agent_capabilities && (
+        <section className="card">
+          <h2>Возможности агента</h2>
+          <p className="help">
+            {data.agent_capabilities.map((cap) => `${cap.name}: L${cap.current_level}`).join(' · ')}
+            {' · '}<Link to="/agent/view">Страница агента</Link>
+          </p>
+        </section>
+      )}
+
+      {(data.unresolved_executions ?? []).length > 0 && (
+        <section className="card">
+          <h2>Незавершённые операции</h2>
+          {data.unresolved_executions!.map((item) => (
+            <div key={item.id}>
+              <p>Операция №{item.id}: {item.action} <code>{item.commit_sha.slice(0, 12)}</code> — {item.state}</p>
+              <AgentArtifacts artifacts={item.agent_artifacts} onChange={refresh}>
+                {(artifact) => artifact.kind === 'incident_draft' && (
+                  <button className="btn btn-outline" onClick={() => {
+                    setResolveId(item.id)
+                    setResolveReason(String(artifact.content.suggested_resolution_text ?? '').slice(0, 500))
+                  }}>Взять текст в форму разбора</button>
+                )}
+              </AgentArtifacts>
+            </div>
+          ))}
+        </section>
+      )}
+
+      <section className="card">
+        <h2>Досье агента для повышения</h2>
+        <p className="help">Агент только готовит черновик. Повышение выполняет человек в форме ниже.</p>
+        <div className="btn-group">
+          {(['deploy', 'rollback'] as const).map((action) => (
+            <button key={action} className="btn btn-outline" disabled={!session} onClick={async () => {
+              try {
+                const task = await requestAgentTask({ goal: 'promotion_dossier', capability: action })
+                setMessage({ text: `Агент готовит досье (задача №${task.id}); обновите страницу позже.`, kind: 'success' })
+              } catch (err: any) {
+                setMessage({ text: err.detail instanceof Object ? JSON.stringify(err.detail) : String(err.detail ?? err.message), kind: 'error' })
+              }
+            }}>Подготовить досье: {action}</button>
+          ))}
+        </div>
+        {(['deploy', 'rollback'] as const).map((action) => (
+          <AgentArtifacts key={action} artifacts={(data.promotion_dossiers?.[action] ?? []).slice(-1)} onChange={refresh}>
+            {(artifact) => (
+              <button className="btn btn-outline" onClick={() => {
+                setPromoAction(action)
+                setPromoIds((artifact.content.candidates ?? []).map((c: any) => c.id).join(', '))
+                setPromoReason(String(artifact.content.draft_reason ?? '').slice(0, 500))
+              }}>Взять в форму повышения</button>
+            )}
+          </AgentArtifacts>
+        ))}
       </section>
 
       <section className="card">

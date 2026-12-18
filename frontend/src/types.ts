@@ -36,11 +36,87 @@ export interface Recommendation {
   llm_explanation: string | null
 }
 
+export interface AgentArtifact {
+  id: number
+  task_id: number
+  kind: 'diagnosis' | 'incident_draft' | 'promotion_dossier' | 'rollback_proposal'
+  recommendation_id: number | null
+  execution_id: number | null
+  capability: string | null
+  content: Record<string, any>
+  evidence_verified: boolean
+  human_feedback: 'confirmed' | 'wrong' | null
+  feedback_by: string | null
+  feedback_at: string | null
+  timestamp: string
+}
+
 export interface Analysis {
   snapshot_id: number
   recommendation_id: number
   snapshot: Snapshot
   recommendation: Recommendation
+  origin?: 'operator' | 'agent'
+  agent_task_id?: number | null
+  agent_artifacts?: AgentArtifact[]
+}
+
+export interface AgentCapability {
+  name: 'observe' | 'diagnose' | 'propose'
+  current_level: number
+  registered_level: number
+  consecutive_evidence_failures: number
+  model: string | null
+  version: number
+  downgraded_at: string | null
+}
+
+export interface AgentTask {
+  id: number
+  trigger: string
+  subject_type: string
+  subject_ref: string
+  goal: string
+  state: string
+  model: string
+  steps_used: number
+  max_steps: number
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+  summary: string | null
+  failure_reason: string | null
+  tool_calls?: {
+    id: number
+    step: number
+    tool: string
+    args_json: string
+    policy_decision: string
+    result_summary: string
+    result_hash: string | null
+    timestamp: string
+  }[]
+  artifacts?: { id: number; kind: string; evidence_verified: number }[]
+}
+
+export interface AgentState {
+  enabled: boolean
+  configured: boolean
+  paused: boolean
+  model: string | null
+  poll_seconds: number
+  capabilities: AgentCapability[]
+  running_task: AgentTask | null
+}
+
+export interface UnresolvedExecution {
+  id: number
+  state: string
+  action: string
+  commit_sha: string
+  environment: string
+  recommendation_id: number
+  agent_artifacts: AgentArtifact[]
 }
 
 export interface Decision {
