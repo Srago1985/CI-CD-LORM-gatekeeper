@@ -58,11 +58,15 @@ npm ci
 npm run build
 cd ..
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e '.[dev]'
+.\.venv\Scripts\python.exe -m pip install -c constraints.txt -e '.[dev]'
 .\.venv\Scripts\python.exe -m pytest
 ```
 
 Без собранного фронтенда приложение не запустится и явно сообщит об этом.
+
+Версии Python-зависимостей зафиксированы в `constraints.txt` (его же использует CI).
+После изменения зависимостей в `pyproject.toml` перегенерируйте файл командой из его
+заголовка (нужен [uv](https://docs.astral.sh/uv/)).
 Проверка фронтенда: `npm run lint` в `frontend/`.
 
 Для запуска необходимо задать локальные переменные окружения:
