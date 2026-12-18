@@ -143,7 +143,7 @@ class AgentRunner:
         }
         task = (
             "Diagnose why the failed checks failed. Fetch the job logs, then call record_diagnosis "
-            "with a category per failed check and verbatim quotes copied from the logs. "
+            "with a category, a confidence (high, medium or low) and its reason per failed check, and verbatim quotes copied from the logs. "
             "Quotes that are not in the logs will be removed."
         )
         return self._llm_loop(ctx, state, task, facts)

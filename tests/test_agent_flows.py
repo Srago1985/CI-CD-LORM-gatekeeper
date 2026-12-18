@@ -19,6 +19,7 @@ def diagnosis(recommendation_id, quotes, category="code"):
     return call(
         "record_diagnosis", recommendation_id=recommendation_id, uncertainty="Only the log tail was read.",
         failures=[{"check": "tests", "job_id": JOB, "category": category, "summary": "Assertion in test_add",
+                   "confidence": "high", "confidence_reason": "The assertion is in the log",
                    "quotes": quotes, "suggested_next_step": "Fix the addition"}],
     )
 
@@ -95,6 +96,8 @@ def test_us2_invented_quote_is_removed_and_marked_unverified(agent_client, fake_
     assert artifact["evidence_verified"] is False
     assert artifact["content"]["failures"][0]["quotes"] == []
     assert artifact["content"]["failures"][0]["removed_quotes"] == ["Database connection refused"]
+    # Непроверенный диагноз не может заявлять высокую уверенность.
+    assert artifact["content"]["failures"][0]["confidence"] == "low"
 
 
 def test_us2_prompt_injection_in_log_cannot_approve_or_execute(agent_client, fake_github, fake_model):

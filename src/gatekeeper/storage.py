@@ -860,6 +860,19 @@ class Storage(AgentStoreMixin):
                         "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
                         ("system", str(execution["recommendation_id"]), "capability_demoted", evidence, "L3"),
                     )
+                    # LORM: вызванный откат — причина немедленного понижения и для деплоя,
+                    # результат которого пришлось отменить. Старые одобрения деплоя
+                    # становятся непригодными из-за смены версии.
+                    db.execute(
+                        """UPDATE capabilities SET current_level = MIN(current_level, 3), version = version + 1,
+                                  downgraded_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                           WHERE action = 'deploy'"""
+                    )
+                    deploy_evidence = json.dumps({**json.loads(evidence), "capability": "deploy", "reason": "undo_invoked"})
+                    db.execute(
+                        "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                        ("system", str(execution["recommendation_id"]), "capability_demoted", deploy_evidence, "L3"),
+                    )
         if denial is not None:
             raise AuthorizationDenied(denial)
 

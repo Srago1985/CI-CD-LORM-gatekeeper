@@ -18,6 +18,11 @@ class Recommendation:
     rollback: str
     alternative: str
     subject_action: Literal["deploy", "rollback"] = "deploy"
+    # Качественная уверенность с причиной (без необоснованных чисел — конституция, принцип III).
+    confidence: Literal["high", "medium", "low"] = "low"
+    confidence_reason: str = ""
+    # Рассмотренные альтернативы и причина, по которой они не выбраны.
+    alternatives_considered: tuple[dict[str, str], ...] = ()
     mode: str = "deterministic"
     llm_status: str = "not_requested"
     llm_explanation: str | None = None
@@ -46,6 +51,7 @@ class LocalExplainer:
             "facts": recommendation.facts,
             "decision": recommendation.action,
             "uncertainty": recommendation.uncertainty,
+            "confidence": recommendation.confidence,
         }
         try:
             response = self._http.post(
@@ -106,6 +112,43 @@ def recommend(snapshot: Snapshot, subject_action: Literal["deploy", "rollback"] 
     )
     if not complete:
         facts += ("Обязательные проверки отсутствуют или неоднозначны.",)
+    failed = complete and any(
+        item.status == "completed" and item.conclusion not in {"success", None}
+        for item in snapshot.observations
+    )
+    verb = "Деплой" if subject_action == "deploy" else "Откат"
+    if successful:
+        confidence = "medium"
+        confidence_reason = (
+            "Все обязательные проверки для этого SHA завершились успешно, но CI не доказывает "
+            "корректность развёртывания, а данные могут измениться после проверки."
+        )
+        alternatives = (
+            {"option": "Задержать действие",
+             "rejected_because": "Нет наблюдаемых причин: все обязательные проверки успешны."},
+            {"option": "Ничего не делать",
+             "rejected_because": "Допустимо; рекомендация лишь предлагает действие, решает человек."},
+        )
+    elif failed:
+        confidence = "high"
+        confidence_reason = "Обязательная проверка этого SHA завершилась неуспешно: это наблюдаемый факт."
+        alternatives = (
+            {"option": verb,
+             "rejected_because": "Обязательная проверка не прошла; успех не подтверждён."},
+            {"option": "Перезапустить CI",
+             "rejected_because": "Система не изменяет GitHub; перезапуск — решение человека."},
+        )
+    else:
+        confidence = "low"
+        confidence_reason = (
+            "Данных недостаточно: проверки отсутствуют, не завершены, неоднозначны или недоступны."
+        )
+        alternatives = (
+            {"option": verb,
+             "rejected_because": "Неизвестное состояние CI не считается успехом."},
+            {"option": "Дождаться завершения CI и повторить анализ",
+             "rejected_because": "Не отвергнуто: это следующий шаг после задержки."},
+        )
     return Recommendation(
         action=subject_action if successful else "delay",
         facts=facts,
@@ -124,4 +167,7 @@ def recommend(snapshot: Snapshot, subject_action: Literal["deploy", "rollback"] 
         rollback="Отдельно проанализировать и одобрить возврат к предыдущему коммиту; автоматического отката нет.",
         alternative="Ничего не делать: оставить текущее состояние учебной среды.",
         subject_action=subject_action,
+        confidence=confidence,
+        confidence_reason=confidence_reason,
+        alternatives_considered=alternatives,
     )

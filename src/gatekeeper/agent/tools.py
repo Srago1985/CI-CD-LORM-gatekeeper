@@ -146,6 +146,8 @@ class Failure(_Args):
     job_id: int = Field(gt=0)
     category: Literal["code", "test_flaky_suspected", "infra", "config", "unknown"]
     summary: str = Field(max_length=1000)
+    confidence: Literal["high", "medium", "low"]
+    confidence_reason: str = Field(min_length=1, max_length=500)
     quotes: list[str] = Field(default_factory=list, max_length=10)
     suggested_next_step: str = Field(default="", max_length=500)
 

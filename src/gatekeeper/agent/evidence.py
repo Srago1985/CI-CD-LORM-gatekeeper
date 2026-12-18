@@ -27,7 +27,14 @@ def verify_diagnosis(failures: list[dict], logs: dict[int, str]) -> tuple[list[d
                 kept.append(quote)
             else:
                 removed.append(quote)
+        checked = {**failure, "quotes": kept, "removed_quotes": removed}
         if removed or (failure["category"] != "unknown" and not kept):
             verified = False
-        result.append({**failure, "quotes": kept, "removed_quotes": removed})
+            # Непроверенное утверждение не может заявлять высокую или среднюю уверенность.
+            if checked.get("confidence") in {"high", "medium"}:
+                checked["confidence"] = "low"
+                checked["confidence_reason"] = (
+                    "Понижено кодом: цитаты не подтверждены логом. " + str(failure.get("confidence_reason", ""))
+                )[:500]
+        result.append(checked)
     return result, verified

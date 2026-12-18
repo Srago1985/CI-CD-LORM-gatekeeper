@@ -31,6 +31,9 @@ export interface Recommendation {
   rollback: string
   alternative: string
   subject_action: 'deploy' | 'rollback'
+  confidence?: 'high' | 'medium' | 'low'
+  confidence_reason?: string
+  alternatives_considered?: { option: string; rejected_because: string }[]
   mode: string
   llm_status: string
   llm_explanation: string | null

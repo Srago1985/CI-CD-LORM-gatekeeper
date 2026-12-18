@@ -634,12 +634,13 @@ def test_local_rollback_restores_previous_verified_state_and_demotes(client, set
         assert db.execute("SELECT state FROM executions WHERE id = ?", (execution_id,)).fetchone()[0] == (
             "verified_success"
         )
+        # Вызванный откат понижает и деплой (LORM: undo invoked).
         assert db.execute(
             "SELECT current_level FROM capabilities WHERE action = 'deploy'"
-        ).fetchone()[0] == 4
+        ).fetchone()[0] == 3
         assert db.execute(
             "SELECT COUNT(*) FROM audit_events WHERE type = 'capability_demoted'"
-        ).fetchone()[0] == 1
+        ).fetchone()[0] == 2
 
 
 @pytest.mark.parametrize("target", ["unknown", "older", "current"])

@@ -78,3 +78,26 @@ def test_unavailable_model_is_explicit_and_never_reported_as_model_output():
     assert result.mode == "deterministic"
     assert result.llm_status == "unavailable"
     assert result.llm_explanation is None
+
+
+def _snapshot_with(status, conclusion):
+    from gatekeeper.github_client import Observation, Snapshot
+    required = ({"name": "tests", "kind": "check_run", "source_id": 1},)
+    return Snapshot("example/training", "a" * 40, "training", required,
+                    (Observation("tests", "check_run", 1, status, conclusion),), "2026-01-01T10:00:00Z")
+
+
+@pytest.mark.parametrize("status,conclusion,action,confidence", [
+    ("completed", "success", "deploy", "medium"),
+    ("completed", "failure", "delay", "high"),
+    ("in_progress", None, "delay", "low"),
+    ("unknown", None, "delay", "low"),
+])
+def test_recommendation_always_states_confidence_and_rejected_alternatives(status, conclusion, action, confidence):
+    from gatekeeper.analysis import recommend
+    result = recommend(_snapshot_with(status, conclusion))
+    assert result.action == action
+    assert result.confidence == confidence and result.confidence_reason
+    assert len(result.alternatives_considered) >= 2
+    assert all(item["option"] and item["rejected_because"] for item in result.alternatives_considered)
+    assert result.alternative.startswith("Ничего не делать")

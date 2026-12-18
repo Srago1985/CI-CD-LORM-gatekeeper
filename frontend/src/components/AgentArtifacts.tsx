@@ -52,6 +52,9 @@ function Body({ artifact }: { artifact: AgentArtifact }) {
           <div key={index} style={{ marginBottom: '0.5rem' }}>
             <p><b>{failure.check}</b> (job {failure.job_id}): <span className="badge badge-other">{failure.category}</span></p>
             <p>{failure.summary}</p>
+            {failure.confidence && (
+              <p className="help">Уверенность: {failure.confidence} — {failure.confidence_reason}</p>
+            )}
             {failure.quotes?.length > 0 && (
               <ul className="fact-list">
                 {failure.quotes.map((quote: string, i: number) => <li key={i}><code>{quote}</code></li>)}

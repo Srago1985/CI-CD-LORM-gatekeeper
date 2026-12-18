@@ -35,3 +35,19 @@ def test_quote_from_another_jobs_log_does_not_count():
 def test_too_short_quote_is_not_evidence():
     _, verified = verify_diagnosis([failure(quotes=["E"])], {1: LOG})
     assert verified is False
+
+
+def test_unverified_failure_confidence_is_capped_to_low():
+    result, verified = verify_diagnosis(
+        [failure(quotes=["invented text here"], confidence="high", confidence_reason="sure")], {1: LOG},
+    )
+    assert verified is False
+    assert result[0]["confidence"] == "low"
+    assert result[0]["confidence_reason"].startswith("Понижено кодом")
+
+
+def test_verified_failure_keeps_stated_confidence():
+    result, _ = verify_diagnosis(
+        [failure(quotes=["FAILED tests/test_math.py::test_add"], confidence="high", confidence_reason="r")], {1: LOG},
+    )
+    assert result[0]["confidence"] == "high"
