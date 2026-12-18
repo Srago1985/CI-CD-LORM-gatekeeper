@@ -2,7 +2,17 @@ name: Tests
 
 on:
   push:
+    branches:
+      - main
+      - local-execution-authority
   pull_request:
+
+# One run per commit: if the same commit is started again (for example a push
+# to main that is also the head of an open pull request), the older run is
+# cancelled and the newer one is the run the gatekeeper reads.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

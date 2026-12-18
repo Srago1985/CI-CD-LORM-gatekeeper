@@ -350,10 +350,13 @@ class GitHubClient:
             run for run in runs if run.get("head_sha") == sha and run.get("workflow_id") == workflow_id
         ]
         try:
-            ordered = sorted(workflow_runs, key=lambda run: _timestamp(run["created_at"]))
-            if len(ordered) > 1 and _timestamp(ordered[-1]["created_at"]) == _timestamp(ordered[-2]["created_at"]):
-                return self._unknown(required, "Workflow ordering is ambiguous")
-            latest = ordered[-1]
+            # Several runs of one workflow can exist for a commit (for example a push
+            # run and a pull_request run). The newest one wins; GitHub run ids grow
+            # with creation order, so they break ties on equal created_at.
+            for run in workflow_runs:
+                if type(run["id"]) is not int or run["id"] <= 0:
+                    raise ValueError("Invalid workflow identity")
+            latest = max(workflow_runs, key=lambda run: (_timestamp(run["created_at"]), run["id"]))
             run_id, attempt, suite_id = latest["id"], latest["run_attempt"], latest["check_suite_id"]
             if any(type(value) is not int or value <= 0 for value in (run_id, attempt, suite_id)):
                 raise ValueError("Invalid workflow identity")

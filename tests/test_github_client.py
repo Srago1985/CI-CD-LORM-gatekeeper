@@ -146,3 +146,49 @@ def test_running_workflow_blocks_successful_status():
     assert client.observe(
         SHA, ({"name": "external", "kind": "status", "source_id": 13},)
     ).observations[0].status == "unknown"
+
+
+def duplicate_run_client(newer_status="completed"):
+    """Two runs of one workflow for one commit (push and pull_request) created in the same second."""
+    suite, run, check, job = fixtures()
+    suite2 = {**suite, "id": 102, "status": newer_status}
+    run2 = {**run, "id": 202, "check_suite_id": 102, "status": newer_status}
+    check2 = {**check, "id": 402, "check_suite": {"id": 102}, "status": newer_status}
+    job2 = {
+        **job, "id": 502, "run_id": 202, "status": newer_status,
+        "check_run_url": "https://api.github.com/repos/example/training/check-runs/402",
+    }
+    jobs = {201: job, 202: job2}
+
+    def handle(request):
+        path = request.url.path
+        if path.endswith("/check-runs"):
+            return httpx.Response(200, json={"total_count": 2, "check_runs": [check, check2]})
+        if path.endswith("/check-suites"):
+            return httpx.Response(200, json={"total_count": 2, "check_suites": [suite, suite2]})
+        if path.endswith("/statuses"):
+            return httpx.Response(200, json=[])
+        if path.endswith("/actions/runs"):
+            # Newer run listed first so the result does not depend on API order.
+            return httpx.Response(200, json={"total_count": 2, "workflow_runs": [run2, run]})
+        if path.endswith("/jobs"):
+            run_id = int(path.split("/actions/runs/")[1].split("/")[0])
+            return httpx.Response(200, json={"total_count": 1, "jobs": [jobs[run_id]]})
+        return httpx.Response(404)
+
+    http = httpx.Client(transport=httpx.MockTransport(handle))
+    return GitHubClient("example/training", "training", "token", http=http)
+
+
+def test_duplicate_runs_with_equal_created_at_pick_newest_run():
+    observation = duplicate_run_client().observe(SHA, REQUIRED).observations[0]
+    assert observation.status == "completed"
+    assert observation.conclusion == "success"
+    assert observation.run_id == 202
+    assert observation.check_id == 402
+
+
+def test_duplicate_runs_newest_incomplete_is_not_replaced_by_older_success():
+    observation = duplicate_run_client("in_progress").observe(SHA, REQUIRED).observations[0]
+    assert observation.status == "unknown"
+    assert observation.run_id == 202
