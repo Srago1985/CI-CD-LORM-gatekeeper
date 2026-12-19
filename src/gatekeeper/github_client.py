@@ -310,6 +310,10 @@ class GitHubClient:
                 f"https://api.github.com/repos/{self.repository}/actions/jobs/{job_id}/logs",
                 headers=self._headers(), follow_redirects=False,
             )
+            if response.status_code == 200:
+                # Некоторые прокси сами следуют редиректу GitHub; ответ всё равно пришёл
+                # от api.github.com, поэтому берём его хвост.
+                return response.content[-max_bytes:].decode("utf-8", errors="replace")
             if response.status_code != 302 or not _trusted_log_location(response.headers.get("location")):
                 raise GitHubUnavailable("Job log location is missing or not trusted")
             # The signed URL must not receive the GitHub token.

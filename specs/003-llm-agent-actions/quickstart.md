@@ -22,6 +22,18 @@ $env:GK_AGENT_POLL_SECONDS = '30'
 
 Тесты используют фальшивую модель с заданными ответами; Ollama не нужен.
 
+Проверка с настоящей моделью (T041), GitHub не нужен:
+
+```powershell
+ollama pull qwen2.5:7b
+$env:GK_LIVE_OLLAMA_TEST = 'true'
+$env:GK_LLM_MODEL = 'qwen2.5:7b'
+.\.venv\Scripts\python.exe -m pytest -q -s tests\test_ollama_live.py
+```
+
+Live-чтение логов в учебном репозитории (T040): `GK_LIVE_GITHUB_TEST=true` и переменные
+из README, затем `pytest -q tests\test_github_live.py -k agent_reader`.
+
 ## Сценарии
 
 | # | Действие | Ожидаемый результат |

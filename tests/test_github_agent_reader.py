@@ -59,3 +59,16 @@ def test_recent_commits_and_runs_are_read_only_and_validated():
 def test_invalid_commit_list_is_unavailable():
     with pytest.raises(GitHubUnavailable):
         client(lambda request: httpx.Response(200, json=[{"sha": "short"}])).list_recent_commits("main", 5)
+
+
+def test_job_logs_accept_direct_api_response_and_keep_tail():
+    def handler(request):
+        assert request.url.host == "api.github.com"
+        return httpx.Response(200, content=b"y" * 50 + b"TAIL")
+
+    assert client(handler).job_logs(77, 6) == "yyTAIL"
+
+
+def test_job_logs_unavailable_on_error_status():
+    with pytest.raises(GitHubUnavailable):
+        client(lambda request: httpx.Response(410)).job_logs(77, 100)

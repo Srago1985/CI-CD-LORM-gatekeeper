@@ -97,3 +97,25 @@ def test_dispatch_returns_run_id_and_verifiable_result(live: dict, client: GitHu
     assert run["head_sha"] == commit_sha
     assert run["conclusion"] == "success"
     client.verify_workflow_artifact(run_id, operation_id, commit_sha)
+
+
+def test_agent_reader_reads_recent_commits_and_job_log(live: dict, client: GitHubClient) -> None:
+    """T040 (фича 003): read-only методы агента против учебного репозитория.
+
+    Лог берётся у job обязательной проверки на GK_LIVE_LOG_SHA (по умолчанию
+    GK_WORKFLOW_SHA). Ничего не записывает в GitHub.
+    """
+    raw = os.environ.get("GK_REQUIRED_CHECKS", "")
+    if not raw:
+        pytest.skip("live job log check requires GK_REQUIRED_CHECKS")
+    branch = os.environ.get("GK_AGENT_BRANCH", "main")
+    commits = client.list_recent_commits(branch, 5)
+    assert commits and all(len(sha) == 40 for sha in commits)
+    sha = os.environ.get("GK_LIVE_LOG_SHA") or live["GK_WORKFLOW_SHA"]
+    snapshot = client.observe(sha, tuple(json.loads(raw)))
+    job_ids = [item.check_id for item in snapshot.observations if item.check_id and item.status == "completed"]
+    if not job_ids:
+        pytest.skip("no completed GitHub Actions job for the chosen SHA")
+    log = client.job_logs(job_ids[0], 4096)
+    assert log.strip(), "job log must not be empty"
+    assert len(log.encode("utf-8")) <= 4096 + 3  # хвост; замена битых байтов может добавить символы
