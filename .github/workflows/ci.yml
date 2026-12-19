@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - local-execution-authority
   pull_request:
 
 # One run per commit: if the same commit is started again (for example a push
