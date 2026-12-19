@@ -113,8 +113,9 @@ LORM, явное одобрение, доказательства, аудит, �
    (merge с `--allow-unrelated-histories`, история обеих сохранена, `training-deploy.yml`
    совпадал побайтово), `ref-test.yml` удалён. Тег и ветка `gk-ref-identity-test-v1`
    оставлены: на них ссылается `specs/001-release-gatekeeper/research.md` как на
-   доказательство эксперимента с выбором ref. Ветку `local-execution-authority`
-   можно удалить, когда она больше не нужна (и убрать её из `push` в `ci.yml`).
+   доказательство эксперимента с выбором ref. Ветка `local-execution-authority`,
+   слитые ветки `claude/project-thread-*` и `merge-into-main` удалены, `push` в
+   `ci.yml` теперь только для `main`.
 2. ~~**Строгая проверка statuses.**~~ Исправлено: status блокируют только runs
    workflow из необязательного `workflow_id` проверки; статус без него считается
    внешним; статус `github-actions[bot]` без `workflow_id` отвергается конфигом.
