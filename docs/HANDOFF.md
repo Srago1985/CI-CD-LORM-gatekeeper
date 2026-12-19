@@ -18,7 +18,8 @@ workflow и артефакта. LLM (Ollama) объясняет решения, 
 Правила проекта — в `.specify/memory/constitution.md` (принципы I–V: уровни
 LORM, явное одобрение, доказательства, аудит, понижение доверия). Спеки — в
 `specs/001-release-gatekeeper`, `specs/002-react-frontend`,
-`specs/003-llm-agent-actions`. Команды Spec Kit лежат в `.github/skills/speckit-*`
+`specs/003-llm-agent-actions`, `specs/004-background-workflow-wait`,
+`specs/005-demo-mode`. Команды Spec Kit лежат в `.github/skills/speckit-*`
 (настроены под Copilot; в Claude их шаги выполнялись вручную).
 
 ## Что сделано (PR 1–4 слиты в `local-execution-authority`, затем она слита в `main`)
@@ -136,6 +137,16 @@ LORM, явное одобрение, доказательства, аудит, �
 5. ~~Зависимости~~ — исправлено: вместо `opentelemetry-api<1.46` требуется
    `fastapi>=0.165.2` (проверено: 253 passed с `opentelemetry-api` 1.46.2);
    `httpx2` добавлен в `dev` для `starlette.testclient`, предупреждение ушло.
+
+### Демо-режим (фича 005)
+
+После сверки со слайдами (слайд 29: понижение нужно продемонстрировать) добавлен
+`python -m gatekeeper.demo`: приложение с имитацией GitHub в памяти, пустой временной
+БД и пультом «Внешний мир (имитация)» (перезапуск CI, выключение GitHub, исход и
+завершение run). Логика gatekeeper не менялась: сбои пульта проходят через обычные пути
+понижения (`failed`, `unverifiable`, `incident` → deploy L3). Размещение в облаке
+отклонено: демо идёт с ноутбука. Сценарий проверен в headless Chrome: повышение
+человеком, run «провал» → deploy снова L3, выключенный GitHub → `unknown` и задержка.
 
 Локально у пользователя:
 - Незакоммиченных правок и worktree `gatekeeper-pr4` больше нет (проверено 19.12.2026).

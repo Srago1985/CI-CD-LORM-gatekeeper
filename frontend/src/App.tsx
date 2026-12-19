@@ -6,6 +6,7 @@ import { RecommendationView } from './pages/RecommendationView'
 import { CapabilityView } from './pages/CapabilityView'
 import { AuditView } from './pages/AuditView'
 import { AgentView } from './pages/AgentView'
+import { DemoView } from './pages/DemoView'
 
 export function App() {
   return (
@@ -18,6 +19,7 @@ export function App() {
             <Route path="/capabilities/view" element={<CapabilityView />} />
             <Route path="/audit/view" element={<AuditView />} />
             <Route path="/agent/view" element={<AgentView />} />
+            <Route path="/demo/view" element={<DemoView />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </Layout>

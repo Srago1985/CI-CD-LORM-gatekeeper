@@ -6,6 +6,8 @@ import type {
   Analysis,
   Capability,
   Decision,
+  DemoOutcome,
+  DemoState,
   UnresolvedExecution,
   Execution,
   PromotionResult,
@@ -19,6 +21,7 @@ export interface UiContext {
   repository: string
   environment: string
   workflow_dispatch_enabled: boolean
+  demo: boolean
 }
 
 export async function getUiContext(): Promise<UiContext> {
@@ -298,4 +301,33 @@ export async function promoteAgentCapability(name: string, reason: string): Prom
   return json(`/agent/capabilities/${name}/promotion`, {
     method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ reason, acknowledged: true }),
   })
+}
+
+// Feature 005: demo control panel ("outside world"), present only in demo mode.
+export async function getDemoState(): Promise<DemoState> {
+  return json<DemoState>('/demo/state')
+}
+
+function postDemo(path: string, body: unknown): Promise<DemoState> {
+  return json<DemoState>(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+}
+
+export function rerunDemoCi(name: string, result: 'success' | 'failure' | 'in_progress'): Promise<DemoState> {
+  return postDemo(`/demo/commits/${encodeURIComponent(name)}/rerun`, { result })
+}
+
+export function setDemoGithub(available: boolean): Promise<DemoState> {
+  return postDemo('/demo/github', { available })
+}
+
+export function setDemoWorkflow(autoCompleteSeconds: number, defaultOutcome: DemoOutcome): Promise<DemoState> {
+  return postDemo('/demo/workflow', { auto_complete_seconds: autoCompleteSeconds, default_outcome: defaultOutcome })
+}
+
+export function completeDemoRun(runId: number, outcome: DemoOutcome): Promise<DemoState> {
+  return postDemo(`/demo/runs/${runId}/complete`, { outcome })
 }

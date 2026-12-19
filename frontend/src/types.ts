@@ -175,3 +175,33 @@ export interface SandboxInit {
   deployed_sha: string
   revision: number
 }
+
+// Feature 005: simulated outside world in demo mode.
+export type DemoOutcome = 'success' | 'failure' | 'bad_artifact'
+
+export interface DemoCommit {
+  name: string
+  sha: string
+  label: string
+  status: 'completed' | 'in_progress'
+  conclusion: 'success' | 'failure' | null
+  attempt: number
+}
+
+export interface DemoRun {
+  run_id: number
+  operation_id: number
+  commit_sha: string
+  status: 'queued' | 'in_progress' | 'completed'
+  outcome: DemoOutcome | null
+  age_seconds: number
+}
+
+export interface DemoState {
+  github_available: boolean
+  auto_complete_seconds: number
+  default_outcome: DemoOutcome
+  commits: DemoCommit[]
+  runs: DemoRun[]
+  log: { at: string; text: string }[]
+}

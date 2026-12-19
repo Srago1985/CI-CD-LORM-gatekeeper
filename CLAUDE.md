@@ -26,5 +26,7 @@ cd frontend; npm ci; npm run build; npm run lint; cd ..
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
+Демо без GitHub и сети: `.\.venv\Scripts\python.exe -m gatekeeper.demo` (фича 005).
+
 Live-тесты (`tests/test_github_live.py`, `tests/test_workflow_live.py`,
 `tests/test_ollama_live.py`) — только opt-in через переменные `GK_LIVE_*`.

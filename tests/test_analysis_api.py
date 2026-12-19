@@ -72,6 +72,7 @@ def test_ui_context_exposes_only_public_configuration(client, settings):
         "repository": settings.repository,
         "environment": settings.environment,
         "workflow_dispatch_enabled": settings.workflow_dispatch_enabled,
+        "demo": False,
     }
     assert "token" not in str(body).lower()
 

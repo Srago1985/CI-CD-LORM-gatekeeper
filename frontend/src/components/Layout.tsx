@@ -43,6 +43,7 @@ export function Layout({ children }: LayoutProps) {
               <Link to="/capabilities/view">Уровни</Link>
               <Link to="/audit/view">Журнал</Link>
               <Link to="/agent/view">Агент</Link>
+              {uiContext?.demo && <Link to="/demo/view">Внешний мир (имитация)</Link>}
             </>
           )}
         </nav>
@@ -59,6 +60,13 @@ export function Layout({ children }: LayoutProps) {
           )}
         </div>
       </header>
+
+      {uiContext?.demo && (
+        <div className="demo-banner" role="status">
+          Демо-режим: GitHub имитируется, действия меняют только учебный симулятор. Сбои внешнего мира
+          вызываются на странице «Внешний мир (имитация)».
+        </div>
+      )}
 
       <div id="toast-container" />
 
