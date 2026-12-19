@@ -113,9 +113,9 @@ LORM, явное одобрение, доказательства, аудит, �
    и `ref-test.yml`), у `local-execution-authority` нет общей истории с `main`,
    PR в `main` открыть нельзя. Решить, какая ветка основная; прибрать
    `ref-test.yml` и тег/ветку `gk-ref-identity-test-v1`.
-2. **Строгая проверка statuses.** `_status` в `github_client.py` даёт unknown,
-   если *любой* workflow коммита запущен после статуса или не завершён —
-   перезапуск постороннего workflow навсегда блокирует статус.
+2. ~~**Строгая проверка statuses.**~~ Исправлено: status блокируют только runs
+   workflow из необязательного `workflow_id` проверки; статус без него считается
+   внешним; статус `github-actions[bot]` без `workflow_id` отвергается конфигом.
 3. **Таймаут workflow.** `GK_WORKFLOW_TIMEOUT` = 120 с: долгая очередь раннера
    → `unverifiable` → deploy падает до L3; ожидание синхронно держит HTTP-запрос.
 4. Мелочи: `update_sandbox`, `record_context`, `apply_sandbox_for_execution`

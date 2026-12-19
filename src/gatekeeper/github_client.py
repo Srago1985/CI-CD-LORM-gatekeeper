@@ -513,11 +513,19 @@ class GitHubClient:
                 return self._unknown(required, "Status is missing or ordering is ambiguous")
             latest = candidates[-1]
             status_time = _timestamp(latest["created_at"])
-            if any(
-                run.get("status") != "completed" or _timestamp(run["run_started_at"]) >= status_time
-                for run in runs
-            ):
-                return self._unknown(required, "A workflow attempt may supersede the commit status")
+            # Only the workflow that publishes this status can supersede it. A status
+            # without workflow_id comes from outside GitHub Actions, so runs of other
+            # workflows on the commit (or their reruns) say nothing about it.
+            workflow_id = required.get("workflow_id")
+            if workflow_id is not None:
+                source_runs = [run for run in runs if run.get("workflow_id") == workflow_id]
+                if not source_runs:
+                    return self._unknown(required, "Status workflow has no run for the commit")
+                if any(
+                    run.get("status") != "completed" or _timestamp(run["run_started_at"]) >= status_time
+                    for run in source_runs
+                ):
+                    return self._unknown(required, "A workflow attempt may supersede the commit status")
             status_id = latest["id"]
             if type(status_id) is not int or status_id <= 0:
                 raise ValueError("Invalid status identity")

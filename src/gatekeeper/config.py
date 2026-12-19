@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+# User id of github-actions[bot], the creator of statuses posted with GITHUB_TOKEN.
+GITHUB_ACTIONS_BOT_ID = 41898282
 
 @dataclass(frozen=True)
 class Settings:
@@ -95,7 +97,8 @@ class Settings:
             raise ValueError("GK_REQUIRED_CHECKS must include at least one trusted check")
         identities = set()
         for check in self.required_checks:
-            if not isinstance(check, dict) or set(check) != {"name", "kind", "source_id"}:
+            base = {"name", "kind", "source_id"}
+            if not isinstance(check, dict) or not base <= set(check) <= base | {"workflow_id"}:
                 raise ValueError("Each required check must contain name, kind and source_id")
             name, kind, source_id = check["name"], check["kind"], check["source_id"]
             if not isinstance(name, str) or not name.strip():
@@ -104,6 +107,16 @@ class Settings:
                 raise ValueError("Required check kind must be check_run or status")
             if type(source_id) is not int or source_id <= 0:
                 raise ValueError("Required check source_id must be a positive numeric GitHub ID")
+            if "workflow_id" in check:
+                workflow_id = check["workflow_id"]
+                if kind != "status":
+                    raise ValueError("Required check workflow_id is allowed only for status checks")
+                if type(workflow_id) is not int or workflow_id <= 0:
+                    raise ValueError("Required check workflow_id must be a positive numeric GitHub ID")
+            elif kind == "status" and source_id == GITHUB_ACTIONS_BOT_ID:
+                # A status posted by GITHUB_TOKEN comes from some workflow: without
+                # knowing which one, a rerun could silently supersede it.
+                raise ValueError("A status from GitHub Actions requires workflow_id")
             identity = (name, kind, source_id)
             if identity in identities:
                 raise ValueError("Duplicate required check")

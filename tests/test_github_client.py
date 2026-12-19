@@ -4,6 +4,7 @@ import pytest
 from gatekeeper.github_client import GitHubClient, GitHubUnavailable
 
 SHA = "a" * 40
+BOUND_STATUS = ({"name": "external", "kind": "status", "source_id": 13, "workflow_id": 301},)
 
 
 def fixtures(attempt=1, latest_status="completed", conclusion="success"):
@@ -129,9 +130,7 @@ def test_newer_workflow_blocks_old_commit_status():
         "state": "success", "created_at": "2026-01-01T09:00:00Z",
     }
     client, _ = make_client(*fixtures(), statuses=[status])
-    observation = client.observe(
-        SHA, ({"name": "external", "kind": "status", "source_id": 13},)
-    ).observations[0]
+    observation = client.observe(SHA, BOUND_STATUS).observations[0]
     assert observation.status == "unknown"
 
 
@@ -143,9 +142,60 @@ def test_running_workflow_blocks_successful_status():
         "state": "success", "created_at": "2026-01-01T10:01:00Z",
     }
     client, _ = make_client(suite, run, check, job, statuses=[status])
-    assert client.observe(
-        SHA, ({"name": "external", "kind": "status", "source_id": 13},)
-    ).observations[0].status == "unknown"
+    assert client.observe(SHA, BOUND_STATUS).observations[0].status == "unknown"
+
+
+def test_unrelated_workflow_does_not_block_status():
+    """Rerun of another workflow (301) after the status must not block it."""
+    suite, run, check, job = fixtures()
+    run["status"] = "in_progress"
+    run["run_started_at"] = "2026-01-01T11:00:00Z"
+    status = {
+        "id": 801, "context": "external", "creator": {"id": 13},
+        "state": "success", "created_at": "2026-01-01T10:01:00Z",
+    }
+    for required in (
+        ({"name": "external", "kind": "status", "source_id": 13},),
+        ({"name": "external", "kind": "status", "source_id": 13, "workflow_id": 999},),
+    ):
+        if "workflow_id" in required[0]:
+            # The status workflow 999 ran before the status and finished.
+            extra = {**run, "id": 202, "workflow_id": 999, "status": "completed",
+                     "run_started_at": "2026-01-01T09:59:00Z"}
+            runs = [run, extra]
+        else:
+            runs = [run]
+        client = runs_client(runs, [status])
+        observation = client.observe(SHA, required).observations[0]
+        assert observation.status == "completed"
+        assert observation.conclusion == "success"
+
+
+def test_bound_status_without_its_workflow_run_is_unknown():
+    status = {
+        "id": 801, "context": "external", "creator": {"id": 13},
+        "state": "success", "created_at": "2026-01-01T10:01:00Z",
+    }
+    required = ({"name": "external", "kind": "status", "source_id": 13, "workflow_id": 999},)
+    client, _ = make_client(*fixtures(), statuses=[status])
+    assert client.observe(SHA, required).observations[0].status == "unknown"
+
+
+def runs_client(runs, statuses):
+    def handle(request):
+        path = request.url.path
+        if path.endswith("/check-runs"):
+            return httpx.Response(200, json={"total_count": 0, "check_runs": []})
+        if path.endswith("/check-suites"):
+            return httpx.Response(200, json={"total_count": 0, "check_suites": []})
+        if path.endswith("/statuses"):
+            return httpx.Response(200, json=list(statuses))
+        if path.endswith("/actions/runs"):
+            return httpx.Response(200, json={"total_count": len(runs), "workflow_runs": runs})
+        return httpx.Response(404)
+
+    http = httpx.Client(transport=httpx.MockTransport(handle))
+    return GitHubClient("example/training", "training", "token", http=http)
 
 
 def duplicate_run_client(newer_status="completed"):

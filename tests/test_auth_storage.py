@@ -155,6 +155,28 @@ def test_configuration_rejects_missing_or_ambiguous_checks(monkeypatch, tmp_path
     assert Settings.from_env().llm_timeout == 180
 
 
+@pytest.mark.parametrize(
+    ("check", "message"),
+    [
+        ({"name": "ci", "kind": "status", "source_id": 41898282}, "requires workflow_id"),
+        ({"name": "ci", "kind": "check_run", "source_id": 1, "workflow_id": 5}, "only for status"),
+        ({"name": "ci", "kind": "status", "source_id": 13, "workflow_id": 0}, "workflow_id"),
+        ({"name": "ci", "kind": "status", "source_id": 13, "workflow_id": "5"}, "workflow_id"),
+        ({"name": "ci", "kind": "status", "source_id": 13, "extra": 1}, "must contain"),
+    ],
+)
+def test_configuration_validates_status_workflow_binding(settings, check, message):
+    with pytest.raises(ValueError, match=message):
+        replace(settings, required_checks=(check,))
+
+
+def test_configuration_accepts_bound_and_external_statuses(settings):
+    replace(settings, required_checks=(
+        {"name": "ci", "kind": "status", "source_id": 41898282, "workflow_id": 5},
+        {"name": "jenkins", "kind": "status", "source_id": 13},
+    ))
+
+
 @pytest.mark.parametrize("timeout", [0, -1, 601, float("nan")])
 def test_configuration_rejects_invalid_llm_timeout(settings, timeout):
     with pytest.raises(ValueError, match="GK_LLM_TIMEOUT"):
