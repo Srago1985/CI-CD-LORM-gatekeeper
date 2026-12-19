@@ -133,6 +133,7 @@ export interface Decision {
   operator_name?: string
   decision: 'approved' | 'rejected'
   consumed: boolean
+  execution_id?: number | null
 }
 
 export interface Capability {
@@ -151,6 +152,10 @@ export interface Execution {
   outcome: string | null
   sandbox_revision: number | null
   execution_mode: string | null
+  dispatched_at: number | null
+  deadline_at: number | null
+  launched_by: string | null
+  resume_state: string | null
   timestamp: string
   recommendation_id: number
   action: string

@@ -18,12 +18,13 @@ from gatekeeper.auth import SESSION_SECONDS, csrf_for, current_operator, login, 
 from gatekeeper.analysis import LocalExplainer
 from gatekeeper.authorization import AuthorizationDenied
 from gatekeeper.config import Settings
-from gatekeeper.execution import execute_local, execute_workflow
+from gatekeeper.execution import confirm_workflow, execute_local, execute_workflow
 from gatekeeper.service import run_analysis
 from gatekeeper.github_client import (
     GitHubAgentReader, GitHubClient, GitHubObserver, GitHubUnavailable, GitHubWorkflowObserver,
 )
 from gatekeeper.storage import DecisionConflict, Storage
+from gatekeeper.workflow_tracker import WorkflowTracker
 
 
 class LoginRequest(BaseModel):
@@ -125,7 +126,11 @@ class AgentPromotionRequest(BaseModel):
 def create_app(
     settings: Settings | None = None, *, github: GitHubObserver | None = None,
     agent_model: AgentModel | None = None, start_agent_thread: bool = True,
+    start_background_threads: bool = True,
 ) -> FastAPI:
+    # Tests drive the background workers by hand (tick()); either flag disables threads.
+    start_threads = start_agent_thread and start_background_threads
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.settings = settings if settings is not None else Settings.from_env()
@@ -161,11 +166,20 @@ def create_app(
                 app.state.storage, app.state.github, app_settings, model, explainer=owned_llm,
             )
             app.state.agent_watcher = AgentWatcher(app.state.agent_runner)
-            if start_agent_thread:
+            if start_threads:
                 app.state.agent_watcher.start()
+        app.state.workflow_tracker = None
+        if app_settings.workflow_dispatch_enabled and isinstance(app.state.github, GitHubWorkflowObserver):
+            # Feature 004: finish workflow executions in the background, also after a restart.
+            app.state.workflow_tracker = WorkflowTracker(app.state.storage, app.state.github, app_settings)
+            app.state.workflow_tracker.recover()
+            if start_threads:
+                app.state.workflow_tracker.start()
         try:
             yield
         finally:
+            if app.state.workflow_tracker is not None:
+                app.state.workflow_tracker.stop()
             if app.state.agent_watcher is not None:
                 app.state.agent_watcher.stop()
             if owned_agent_model is not None:
@@ -357,6 +371,25 @@ def create_app(
             raise HTTPException(status_code=404, detail="Execution not found")
         execution["agent_artifacts"] = request.app.state.storage.list_agent_artifacts(execution_id=execution_id)
         return execution
+
+    @app.post("/executions/{execution_id}/confirm")
+    def confirm_execution(execution_id: int, request: Request):
+        operator = current_operator(request)
+        require_csrf(request, operator)
+        github = request.app.state.github
+        if not isinstance(github, GitHubWorkflowObserver):
+            raise HTTPException(status_code=503, detail="GitHub workflow client is unavailable")
+        try:
+            return confirm_workflow(
+                request.app.state.storage, github, request.app.state.settings,
+                execution_id, operator["name"], token_hash(request.cookies["gatekeeper_session"]),
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (DecisionConflict, AuthorizationDenied) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
 
     @app.post("/executions/{execution_id}/resolve")
     def resolve_execution(execution_id: int, payload: ResolveRequest, request: Request):

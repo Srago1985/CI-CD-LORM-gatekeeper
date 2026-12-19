@@ -30,6 +30,17 @@ def reject_agent_actor(actor: str) -> None:
         raise AuthorizationDenied("This action requires a human operator")
 
 
+# Executions in these states are unfinished: they block new executions and can be
+# closed by an operator review.
+UNRESOLVED_STATES = (
+    "reserved", "dispatching", "running", "verifying", "sandbox_applied",
+    "awaiting_confirmation", "dispatch_unknown", "unverifiable", "incident",
+)
+UNRESOLVED_STATES_SQL = "(" + ", ".join(f"'{state}'" for state in UNRESOLVED_STATES) + ")"
+# Workflow executions the background tracker advances (feature 004).
+TRACKED_WORKFLOW_STATES = ("running", "verifying", "sandbox_applied")
+
+
 # action_id of an audit event names the object the event is about. A bare
 # number is a recommendation id (the original format); other objects carry a
 # prefix. Unknown values are reported as they are, without guessing.
@@ -136,6 +147,8 @@ class Storage(AgentStoreMixin):
                     id INTEGER PRIMARY KEY, approval_id INTEGER NOT NULL UNIQUE REFERENCES approvals(id),
                     state TEXT NOT NULL, snapshot_fingerprint TEXT NOT NULL, github_run_id INTEGER UNIQUE,
                     actual_sha TEXT, outcome TEXT, sandbox_revision INTEGER, execution_mode TEXT,
+                    dispatched_at INTEGER, deadline_at INTEGER, launched_by TEXT,
+                    launch_session_hash TEXT, resume_state TEXT,
                     timestamp TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
                 );
                 """ + AGENT_SCHEMA
@@ -147,6 +160,12 @@ class Storage(AgentStoreMixin):
                     db.execute("ALTER TABLE executions ADD COLUMN sandbox_revision INTEGER")
                 if "execution_mode" not in columns:
                     db.execute("ALTER TABLE executions ADD COLUMN execution_mode TEXT")
+                for column, column_type in (
+                    ("dispatched_at", "INTEGER"), ("deadline_at", "INTEGER"), ("launched_by", "TEXT"),
+                    ("launch_session_hash", "TEXT"), ("resume_state", "TEXT"),
+                ):
+                    if column not in columns:
+                        db.execute(f"ALTER TABLE executions ADD COLUMN {column} {column_type}")
                 recommendation_columns = {row["name"] for row in db.execute("PRAGMA table_info(recommendations)")}
                 if "origin" not in recommendation_columns:
                     db.execute(
@@ -276,9 +295,7 @@ class Storage(AgentStoreMixin):
             ):
                 raise DecisionConflict("Baseline does not match the current CI and recommendation")
             if db.execute(
-                "SELECT 1 FROM executions WHERE state IN "
-                "('reserved', 'dispatching', 'running', 'verifying', 'sandbox_applied', "
-                "'dispatch_unknown', 'unverifiable', 'incident') LIMIT 1"
+                "SELECT 1 FROM executions WHERE state IN " + UNRESOLVED_STATES_SQL + " LIMIT 1"
             ).fetchone():
                 raise DecisionConflict("An unresolved execution requires review")
             updated = db.execute(
@@ -401,9 +418,13 @@ class Storage(AgentStoreMixin):
 
     def get_decision(self, recommendation_id: int) -> dict | None:
         with self.connect() as db:
+            # execution_id lets the page find the operation again after a reload or a
+            # new login, e.g. to confirm a parked workflow execution (feature 004).
             row = db.execute(
-                """SELECT id, action, decision, consumed, operator_name, timestamp
-                   FROM approvals WHERE recommendation_id = ?""", (recommendation_id,)
+                """SELECT approvals.id, approvals.action, approvals.decision, approvals.consumed,
+                          approvals.operator_name, approvals.timestamp, executions.id AS execution_id
+                   FROM approvals LEFT JOIN executions ON executions.approval_id = approvals.id
+                   WHERE approvals.recommendation_id = ?""", (recommendation_id,)
             ).fetchone()
             return dict(row) if row else None
 
@@ -552,9 +573,7 @@ class Storage(AgentStoreMixin):
             ):
                 denial = "Current CI or execution context does not match approval"
             elif db.execute(
-                "SELECT 1 FROM executions WHERE state IN "
-                "('reserved', 'dispatching', 'running', 'verifying', 'sandbox_applied', "
-                "'dispatch_unknown', 'unverifiable', 'incident') LIMIT 1"
+                "SELECT 1 FROM executions WHERE state IN " + UNRESOLVED_STATES_SQL + " LIMIT 1"
             ).fetchone():
                 denial = "An unresolved execution requires review"
             if denial is not None:
@@ -585,6 +604,9 @@ class Storage(AgentStoreMixin):
             row = db.execute(
                 """SELECT executions.id, executions.approval_id, executions.state,
                           executions.github_run_id, executions.actual_sha, executions.outcome,
+                          executions.sandbox_revision, executions.execution_mode,
+                          executions.dispatched_at, executions.deadline_at, executions.launched_by,
+                          executions.resume_state,
                           executions.timestamp, approvals.recommendation_id, approvals.action,
                           approvals.commit_sha, approvals.environment, approvals.operator_name
                    FROM executions JOIN approvals ON approvals.id = executions.approval_id
@@ -694,8 +716,13 @@ class Storage(AgentStoreMixin):
         return execution, denial
 
     def begin_dispatch(
-        self, execution_id: int, actor: str, session_hash: str, snapshot: "Snapshot"
+        self, execution_id: int, actor: str, session_hash: str, snapshot: "Snapshot",
+        *, timeout: int | None = None, now: int | None = None,
     ) -> None:
+        if timeout is not None and (type(timeout) is not int or timeout <= 0):
+            raise ValueError("Invalid workflow timeout")
+        dispatched_at = int(time.time()) if now is None else now
+        deadline_at = None if timeout is None else dispatched_at + timeout
         with self.connect() as db, db:
             db.execute("BEGIN IMMEDIATE")
             execution, denial = self._check_execution_authorization(
@@ -709,11 +736,18 @@ class Storage(AgentStoreMixin):
             else:
                 if execution is None:
                     raise RuntimeError("Authorized execution is missing")
-                db.execute("UPDATE executions SET state = 'dispatching' WHERE id = ?", (execution_id,))
+                # The deadline and the launching session let the background tracker
+                # finish the operation later, also after a restart (feature 004).
+                db.execute(
+                    """UPDATE executions SET state = 'dispatching', dispatched_at = ?, deadline_at = ?,
+                              launched_by = ?, launch_session_hash = ? WHERE id = ?""",
+                    (dispatched_at, deadline_at, actor, session_hash, execution_id),
+                )
                 db.execute(
                     "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
                     (actor, str(execution["recommendation_id"]), "dispatch_started",
-                     json.dumps({"execution_id": execution_id}), "dispatching"),
+                     json.dumps({"execution_id": execution_id, "deadline_at": deadline_at}),
+                     "dispatching"),
                 )
         if denial is not None:
             raise AuthorizationDenied(denial)
@@ -947,13 +981,31 @@ class Storage(AgentStoreMixin):
         if denial is not None:
             raise AuthorizationDenied(denial)
 
-    def record_incident(self, execution_id: int, outcome: str, reason: str) -> None:
+    def record_incident(
+        self, execution_id: int, outcome: str, reason: str, *, timed_out: bool = False,
+    ) -> None:
         if outcome not in {"failed", "unverifiable", "incident", "dispatch_unknown"}:
             raise ValueError("Invalid incident outcome")
         if not reason.strip() or len(reason) > 500:
             raise ValueError("Invalid incident reason")
         with self.connect() as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if timed_out:
+                row = db.execute(
+                    """SELECT approvals.recommendation_id, executions.dispatched_at, executions.deadline_at
+                       FROM executions JOIN approvals ON approvals.id = executions.approval_id
+                       WHERE executions.id = ?""",
+                    (execution_id,),
+                ).fetchone()
+                if row is None:
+                    raise LookupError("Execution not found")
+                db.execute(
+                    "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                    ("system", str(row["recommendation_id"]), "workflow_timed_out",
+                     json.dumps({"execution_id": execution_id, "dispatched_at": row["dispatched_at"],
+                                 "deadline_at": row["deadline_at"]}),
+                     outcome),
+                )
             self._record_incident(db, execution_id, outcome, reason)
 
     def _record_incident(
@@ -1016,10 +1068,7 @@ class Storage(AgentStoreMixin):
             ).fetchone()
             if execution is None:
                 raise LookupError("Execution not found")
-            if execution["state"] not in {
-                "reserved", "dispatching", "running", "verifying", "sandbox_applied",
-                "dispatch_unknown", "unverifiable", "incident",
-            }:
+            if execution["state"] not in UNRESOLVED_STATES:
                 raise DecisionConflict("Execution does not require review")
             db.execute("UPDATE executions SET state = 'reviewed' WHERE id = ?", (execution_id,))
             db.execute(
@@ -1040,6 +1089,143 @@ class Storage(AgentStoreMixin):
                     (actor, str(execution["recommendation_id"]), event, evidence, result),
                 )
             return {"id": execution_id, "state": "reviewed"}
+
+    def session_active(self, name: str | None, session_hash: str | None, now: int | None = None) -> bool:
+        if not name or not session_hash:
+            return False
+        with self.connect() as db:
+            return db.execute(
+                """SELECT 1 FROM sessions JOIN operators ON operators.name = sessions.operator_name
+                   WHERE sessions.token_hash = ? AND operators.name = ?
+                   AND operators.active = 1 AND sessions.expires_at > ?""",
+                (session_hash, name, int(time.time()) if now is None else now),
+            ).fetchone() is not None
+
+    def get_tracked_execution(self, execution_id: int) -> dict | None:
+        """Execution fields the workflow tracker needs, including the launching session."""
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT executions.id, executions.state, executions.github_run_id,
+                          executions.sandbox_revision, executions.deadline_at, executions.launched_by,
+                          executions.launch_session_hash, approvals.commit_sha, approvals.environment
+                   FROM executions JOIN approvals ON approvals.id = executions.approval_id
+                   WHERE executions.id = ?""",
+                (execution_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def workflow_executions_to_track(self) -> list[int]:
+        placeholders = ",".join("?" for _ in TRACKED_WORKFLOW_STATES)
+        with self.connect() as db:
+            return [row["id"] for row in db.execute(
+                f"""SELECT id FROM executions WHERE github_run_id IS NOT NULL
+                    AND state IN ({placeholders}) ORDER BY id""",
+                TRACKED_WORKFLOW_STATES,
+            )]
+
+    def await_confirmation(self, execution_id: int, from_state: str) -> bool:
+        """Park a workflow execution whose launching session is gone (feature 004).
+
+        Nothing is applied and no level changes; an operator confirms later.
+        Returns False if the execution already left from_state.
+        """
+        if from_state not in TRACKED_WORKFLOW_STATES:
+            raise ValueError("Invalid state to await confirmation from")
+        with self.connect() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT approvals.recommendation_id FROM executions
+                   JOIN approvals ON approvals.id = executions.approval_id
+                   WHERE executions.id = ? AND executions.state = ?""",
+                (execution_id, from_state),
+            ).fetchone()
+            if row is None:
+                return False
+            db.execute(
+                "UPDATE executions SET state = 'awaiting_confirmation', resume_state = ? WHERE id = ?",
+                (from_state, execution_id),
+            )
+            db.execute(
+                "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                ("system", str(row["recommendation_id"]), "execution_awaiting_confirmation",
+                 json.dumps({"execution_id": execution_id, "resume_state": from_state,
+                             "reason": "Launching operator session is no longer active"}),
+                 "awaiting_confirmation"),
+            )
+            return True
+
+    def confirm_execution(self, execution_id: int, actor: str, session_hash: str) -> str:
+        """An operator resumes a parked execution; every later step rechecks authorization."""
+        reject_agent_actor(actor)
+        with self.connect() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            active = db.execute(
+                """SELECT 1 FROM sessions JOIN operators ON operators.name = sessions.operator_name
+                   WHERE sessions.token_hash = ? AND operators.name = ?
+                   AND operators.active = 1 AND sessions.expires_at > ?""",
+                (session_hash, actor, int(time.time())),
+            ).fetchone()
+            if active is None:
+                raise PermissionError("Operator session is no longer active")
+            row = db.execute(
+                """SELECT executions.state, executions.resume_state, approvals.recommendation_id
+                   FROM executions JOIN approvals ON approvals.id = executions.approval_id
+                   WHERE executions.id = ?""",
+                (execution_id,),
+            ).fetchone()
+            if row is None:
+                raise LookupError("Execution not found")
+            if row["state"] != "awaiting_confirmation" or row["resume_state"] not in TRACKED_WORKFLOW_STATES:
+                raise DecisionConflict("Execution is not awaiting confirmation")
+            db.execute(
+                "UPDATE executions SET state = ?, resume_state = NULL WHERE id = ?",
+                (row["resume_state"], execution_id),
+            )
+            db.execute(
+                "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                (actor, str(row["recommendation_id"]), "execution_confirmed",
+                 json.dumps({"execution_id": execution_id, "resume_state": row["resume_state"]}),
+                 row["resume_state"]),
+            )
+            return row["resume_state"]
+
+    def recover_workflow_executions(self, timeout: int) -> dict:
+        """Startup recovery (feature 004, research R9).
+
+        A dispatch without a recorded run may or may not have reached GitHub: it
+        becomes dispatch_unknown and is never repeated. Tracked executions get a
+        deadline if they predate it, and a resume event; the tracker then advances
+        them as usual.
+        """
+        unknown, resumed = [], []
+        placeholders = ",".join("?" for _ in TRACKED_WORKFLOW_STATES)
+        with self.connect() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            for row in db.execute(
+                "SELECT id FROM executions WHERE state = 'dispatching' AND github_run_id IS NULL ORDER BY id"
+            ).fetchall():
+                self._record_incident(
+                    db, row["id"], "dispatch_unknown",
+                    "Application restarted before the workflow run was recorded",
+                )
+                unknown.append(row["id"])
+            db.execute(
+                f"""UPDATE executions SET deadline_at = CAST(strftime('%s', timestamp) AS INTEGER) + ?
+                    WHERE deadline_at IS NULL AND github_run_id IS NOT NULL AND state IN ({placeholders})""",
+                (timeout, *TRACKED_WORKFLOW_STATES),
+            )
+            for row in db.execute(
+                f"""SELECT id, state FROM executions
+                    WHERE github_run_id IS NOT NULL AND state IN ({placeholders}) ORDER BY id""",
+                TRACKED_WORKFLOW_STATES,
+            ).fetchall():
+                db.execute(
+                    "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                    ("system", f"execution:{row['id']}", "workflow_tracking_resumed",
+                     json.dumps({"execution_id": row["id"]}), row["state"]),
+                )
+                resumed.append(row["id"])
+        return {"dispatch_unknown": unknown, "resumed": resumed}
 
     def promote_capability(
         self, *, action: str, actor: str, session_hash: str, reviewed_ids: list[int],
@@ -1078,9 +1264,7 @@ class Storage(AgentStoreMixin):
             if db.execute("SELECT 1 FROM sandbox_baselines").fetchone() is None:
                 raise DecisionConflict("A verified sandbox baseline is required")
             if db.execute(
-                "SELECT 1 FROM executions WHERE state IN "
-                "('reserved', 'dispatching', 'running', 'verifying', 'sandbox_applied', "
-                "'dispatch_unknown', 'unverifiable', 'incident') LIMIT 1"
+                "SELECT 1 FROM executions WHERE state IN " + UNRESOLVED_STATES_SQL + " LIMIT 1"
             ).fetchone():
                 raise DecisionConflict("An unresolved execution requires review")
             policy = db.execute("SELECT checks_json FROM project_policy WHERE id = 1").fetchone()

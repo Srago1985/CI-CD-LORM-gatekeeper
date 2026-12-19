@@ -1,10 +1,11 @@
 import { useState, useEffect } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
 import {
-  getAnalysis, getDecision, recordDecision, execute, initializeSandbox, requestAgentTask,
+  getAnalysis, getDecision, getExecution, recordDecision, execute, initializeSandbox, requestAgentTask,
 } from '../api'
 import { AgentArtifacts } from '../components/AgentArtifacts'
-import type { Decision, Analysis } from '../types'
+import { ExecutionStatus } from '../components/ExecutionStatus'
+import type { Decision, Analysis, Execution } from '../types'
 import { useSession } from '../hooks/useSession'
 import { useUiContext } from '../hooks/useUiContext'
 
@@ -30,7 +31,7 @@ export function RecommendationView() {
   const [workflowRiskAck, setWorkflowRiskAck] = useState(false)
   const [executionMode, setExecutionMode] = useState<'local' | 'github_workflow'>('local')
   const [execLoading, setExecLoading] = useState(false)
-  const [executionResult, setExecutionResult] = useState<string | null>(null)
+  const [execution, setExecution] = useState<Execution | null>(null)
 
   const approvalId = decision?.id ?? null
 
@@ -38,7 +39,14 @@ export function RecommendationView() {
     let mounted = true
     Promise.all([
       getAnalysis(id).then((a) => { if (mounted) setAnalysis(a) }),
-      getDecision(id).then((d) => { if (mounted) setDecision(d) }),
+      getDecision(id).then(async (d) => {
+        if (mounted) setDecision(d)
+        // Операция могла быть запущена раньше (или ждёт подтверждения после выхода из системы).
+        if (d?.execution_id) {
+          const existing = await getExecution(d.execution_id).catch(() => null)
+          if (mounted && existing) setExecution(existing)
+        }
+      }),
     ])
       .catch((err: any) => {
         if (mounted) setLoadError(err.detail instanceof Object ? JSON.stringify(err.detail) : String(err.detail ?? err.message))
@@ -105,7 +113,7 @@ export function RecommendationView() {
       })
       setExecutionAck(false)
       // Результат операции остаётся на странице: blocked/incident/unverifiable — не успех.
-      setExecutionResult(`Операция №${result.id}: ${result.state}${result.outcome ? '; ' + result.outcome : ''}`)
+      setExecution(result)
       const refreshed = await getDecision(id).catch(() => null)
       if (refreshed) setDecision(refreshed)
     } catch (err: any) {
@@ -308,7 +316,7 @@ export function RecommendationView() {
             Выполнить отдельно одобренное действие только в локальном симуляторе. Одобрение
             одноразовое.
           </p>
-          {executionResult && <div className="message success">{executionResult}</div>}
+          {execution && <ExecutionStatus execution={execution} onChange={setExecution} />}
           <form onSubmit={handleExecute}>
             <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
               <input
@@ -370,10 +378,10 @@ export function RecommendationView() {
           </form>
         </section>
       )}
-      {!canExecute && executionResult && (
+      {!canExecute && execution && (
         <section className="card">
           <h2>Результат выполнения</h2>
-          <div className="message success">{executionResult}</div>
+          <ExecutionStatus execution={execution} onChange={setExecution} />
           <p className="help">
             blocked, incident и unverifiable не означают успех. Подробности — в журнале.
           </p>

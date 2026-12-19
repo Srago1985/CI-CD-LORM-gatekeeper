@@ -27,7 +27,8 @@ class Settings:
     initial_sha: str | None = None
     promotion_min_count: int | None = None
     promotion_min_period_seconds: int | None = None
-    workflow_timeout: int = 120
+    workflow_timeout: int = 1800
+    workflow_poll_seconds: int = 5
     agent_enabled: bool = False
     agent_branch: str = "main"
     agent_poll_seconds: int = 30
@@ -77,8 +78,10 @@ class Settings:
             raise ValueError("GK_PROMOTION_MIN_COUNT must be at least 2")
         if self.promotion_min_period_seconds is not None and self.promotion_min_period_seconds <= 0:
             raise ValueError("GK_PROMOTION_MIN_PERIOD_SECONDS must be positive")
-        if not 1 <= self.workflow_timeout <= 600:
-            raise ValueError("GK_WORKFLOW_TIMEOUT must be between 1 and 600 seconds")
+        if not 60 <= self.workflow_timeout <= 21600:
+            raise ValueError("GK_WORKFLOW_TIMEOUT must be between 60 and 21600 seconds")
+        if not 2 <= self.workflow_poll_seconds <= 60:
+            raise ValueError("GK_WORKFLOW_POLL_SECONDS must be between 2 and 60 seconds")
         if self.agent_enabled and self.llm_model is None:
             raise ValueError("GK_AGENT_ENABLED requires GK_LLM_MODEL")
         if not re.fullmatch(r"[A-Za-z0-9_.-][A-Za-z0-9_./-]*", self.agent_branch) or ".." in self.agent_branch:
@@ -160,7 +163,8 @@ class Settings:
             initial_sha=os.environ.get("GK_INITIAL_SHA") or None,
             promotion_min_count=int(os.environ["GK_PROMOTION_MIN_COUNT"]) if os.environ.get("GK_PROMOTION_MIN_COUNT") else None,
             promotion_min_period_seconds=int(os.environ["GK_PROMOTION_MIN_PERIOD_SECONDS"]) if os.environ.get("GK_PROMOTION_MIN_PERIOD_SECONDS") else None,
-            workflow_timeout=int(os.environ.get("GK_WORKFLOW_TIMEOUT", "120")),
+            workflow_timeout=int(os.environ.get("GK_WORKFLOW_TIMEOUT", "1800")),
+            workflow_poll_seconds=int(os.environ.get("GK_WORKFLOW_POLL_SECONDS", "5")),
             agent_enabled=agent_enabled == "true",
             agent_branch=os.environ.get("GK_AGENT_BRANCH") or "main",
             agent_poll_seconds=int(os.environ.get("GK_AGENT_POLL_SECONDS", "30")),

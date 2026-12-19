@@ -19,6 +19,10 @@ class GitHubUnavailable(RuntimeError):
     """GitHub data is unavailable or cannot be verified."""
 
 
+class WorkflowMismatch(GitHubUnavailable):
+    """A workflow run does not match the approved operation: not a transient failure."""
+
+
 class DispatchUnknown(RuntimeError):
     """A dispatch may have succeeded despite an unavailable response."""
 
