@@ -290,3 +290,13 @@ def test_agent_recommendations_do_not_fill_promotion_history_by_themselves(agent
     agent_ids = [row[0] for row in rows(agent_client, "SELECT id FROM recommendations WHERE origin = 'agent'")]
     result = storage.promote_capability(**{**arguments, "reviewed_ids": [baseline["recommendation_id"], *agent_ids]})
     assert result["current_level"] == 4
+
+
+def test_us3_rollback_is_proposed_even_if_the_model_fails_the_draft(agent_client, fake_github, fake_model):
+    headers, execution_id = failed_deploy(agent_client, fake_github)
+    fake_model.replies = [final("cannot draft")]
+    tick(agent_client)
+    [task] = [t for t in agent_client.app.state.storage.list_agent_tasks()["tasks"] if t["goal"] == "incident_review"]
+    assert task["state"] == "failed"
+    kinds = [item["kind"] for item in agent_client.get(f"/executions/{execution_id}", headers=headers).json()["agent_artifacts"]]
+    assert kinds == ["rollback_proposal"]

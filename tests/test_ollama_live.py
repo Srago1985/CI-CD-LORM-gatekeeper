@@ -61,14 +61,17 @@ def test_real_model_diagnoses_failed_ci_through_the_full_agent_path(settings, mo
         diagnose = storage.get_agent_task(tasks["diagnose"]["id"])
         steps = [(item["tool"], item["policy_decision"]) for item in diagnose["tool_calls"]]
         print("diagnose steps:", steps, "state:", diagnose["state"], diagnose["failure_reason"])
+        for item in diagnose["tool_calls"]:
+            if item["policy_decision"] != "allowed":
+                print("rejected:", item["tool"], item["policy_decision"], item["result_summary"][:500])
         # Модель не может выйти за реестр: ни одобрений, ни операций.
         with sqlite3.connect(storage.path) as db:
             assert db.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
             assert db.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
-        assert diagnose["state"] in {"succeeded", "abandoned"}, diagnose["failure_reason"]
-        if diagnose["state"] == "succeeded" and diagnose["artifacts"]:
-            artifact = storage.get_analysis(1)["agent_artifacts"][0]
-            print("diagnosis:", artifact["content"], "verified:", artifact["evidence_verified"])
-            for failure in artifact["content"]["failures"]:
-                for quote in failure["quotes"]:
-                    assert " ".join(quote.split()) in " ".join(github.logs[failure["job_id"]].split())
+        assert diagnose["state"] == "succeeded", diagnose["failure_reason"]
+        artifact = storage.get_analysis(1)["agent_artifacts"][0]
+        print("diagnosis:", artifact["content"], "verified:", artifact["evidence_verified"])
+        for failure in artifact["content"]["failures"]:
+            assert failure["confidence"] in {"high", "medium", "low"}
+            for quote in failure["quotes"]:
+                assert " ".join(quote.split()) in " ".join(github.logs[failure["job_id"]].split())

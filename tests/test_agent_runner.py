@@ -111,3 +111,32 @@ def test_agent_disabled_by_default_keeps_001_behaviour(settings):
 def test_enabled_agent_requires_a_model(settings):
     with pytest.raises(ValueError):
         replace(settings, agent_enabled=True)
+
+
+def test_final_without_terminal_tool_is_not_success(agent_client, fake_github, fake_model):
+    from tests.fakes import final
+    fake_model.replies = [call("fetch_job_logs", job_id=JOB), final("nothing to say")]
+    task = run_diagnose(agent_client, fake_github)
+    assert task["state"] == "failed"
+    assert task["failure_reason"].startswith("Model finished without a successful record_diagnosis")
+
+
+def test_rejected_arguments_are_explained_and_model_can_retry(agent_client, fake_github, fake_model):
+    good = {"recommendation_id": 1, "uncertainty": "tail only", "failures": [{
+        "check": "tests", "job_id": JOB, "category": "code", "summary": "assert", "confidence": "high",
+        "confidence_reason": "in log", "quotes": ["AssertionError: expected 2 but got 3"]}]}
+    bad = {"recommendation_id": 1, "failures": [{"check": "tests", "job_id": JOB, "category": "code",
+                                                 "summary": "assert", "quotes": []}]}
+    fake_model.replies = [call("fetch_job_logs", job_id=JOB), call("record_diagnosis", **bad),
+                          call("record_diagnosis", **good)]
+    task = run_diagnose(agent_client, fake_github)
+    assert task["state"] == "succeeded"
+    feedback = fake_model.messages[-1][-1]["content"]
+    assert "uncertainty" in feedback and "failures.0.confidence" in feedback
+    assert "Fix it and continue" in feedback
+
+
+def test_diagnose_prompt_contains_a_call_example(agent_client, fake_github, fake_model):
+    fake_model.replies = [call("fetch_job_logs", job_id=JOB)]
+    run_diagnose(agent_client, fake_github)
+    assert '"tool": "record_diagnosis"' in fake_model.messages[0][1]["content"]

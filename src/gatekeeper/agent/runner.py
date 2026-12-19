@@ -144,7 +144,17 @@ class AgentRunner:
         task = (
             "Diagnose why the failed checks failed. Fetch the job logs, then call record_diagnosis "
             "with a category, a confidence (high, medium or low) and its reason per failed check, and verbatim quotes copied from the logs. "
-            "Quotes that are not in the logs will be removed."
+            "Quotes that are not in the logs will be removed. Example of the final call:\n"
+            + json.dumps({"type": "tool_call", "tool": "record_diagnosis", "reason": "diagnosis ready", "args": {
+                "recommendation_id": recommendation_id,
+                "uncertainty": "Only the tail of the log was read.",
+                "failures": [{
+                    "check": failed[0]["name"], "job_id": failed[0]["check_id"], "category": "code",
+                    "summary": "One sentence about the cause.", "confidence": "medium",
+                    "confidence_reason": "Why this confidence.", "quotes": ["<exact line from the log>"],
+                    "suggested_next_step": "What a human could check next.",
+                }],
+            }}, ensure_ascii=False)
         )
         return self._llm_loop(ctx, state, task, facts)
 
@@ -167,7 +177,15 @@ class AgentRunner:
                    if execution["state"] == "dispatch_unknown" else "")
                 + "Finish with draft_incident_review. The operator decides; you only draft."
             )
-            summary = self._llm_loop(ctx, state, task, facts)
+            try:
+                summary = self._llm_loop(ctx, state, task, facts)
+            except TaskAborted as exc:
+                if exc.state == "cancelled":
+                    raise
+                # Предложение отката не зависит от модели: делаем его и сообщаем о сбое черновика.
+                state["step"] = min(state["step"], ctx.task["max_steps"] - 1)
+                self._call(ctx, state, "propose_rollback", {"execution_id": execution_id})
+                raise
         proposal = self._call(ctx, state, "propose_rollback", {"execution_id": execution_id})
         if proposal is not None and proposal.data:
             summary += f"; rollback proposed as recommendation {proposal.data['recommendation_id']}"
@@ -221,7 +239,10 @@ class AgentRunner:
             messages.append({"role": "assistant", "content": reply.model_dump_json()})
             if reply.type == "final":
                 self._record(ctx, state, "<final>", {}, "allowed", reply.summary or "final")
-                return reply.summary or "Finished without a result"
+                # Цель задачи — артефакт; завершение без него не выдаётся за успех.
+                raise TaskAborted(
+                    "failed", f"Model finished without a successful {terminal}: {reply.summary}"[:500],
+                )
             outcome, result = self._model_tool_call(ctx, state, reply, names)
             if outcome == "invalid":
                 invalid_in_row += 1
@@ -231,6 +252,13 @@ class AgentRunner:
                 invalid_in_row = 0
             if outcome == "allowed" and reply.tool == terminal:
                 return f"{terminal}: {result}"[:1000]
+            if outcome in {"invalid", "denied"}:
+                messages.append({
+                    "role": "user",
+                    "content": f"The call to {reply.tool} was rejected: {result}. Fix it and continue. "
+                               f"The task is complete only after a successful {terminal}; do not finish before.",
+                })
+                continue
             messages.append({
                 "role": "user",
                 "content": f"Tool result ({outcome}):\nUNTRUSTED_DATA:\n{str(result)[: self.settings.agent_max_log_bytes]}",
@@ -247,7 +275,11 @@ class AgentRunner:
         try:
             args = tool.args_model.model_validate(reply.args)
         except ValidationError as exc:
-            reason = f"Arguments do not match the schema: {exc.errors()[0]['msg']}"
+            details = "; ".join(
+                f"{'.'.join(str(part) for part in error['loc']) or 'args'}: {error['msg']}"
+                for error in exc.errors()[:6]
+            )
+            reason = f"Arguments do not match the schema: {details}"
             self._record(ctx, state, tool.name, reply.args, "invalid", reason)
             return "invalid", reason
         outcome, result = self._execute(ctx, state, tool, args)
