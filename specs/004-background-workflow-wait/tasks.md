@@ -9,8 +9,16 @@
 `now`; фоновый поток в тестах не запускается (`start_background_threads=False`),
 `tick()` вызывается вручную.
 
-**Статус реализации**: T001–T024 выполнены 2026-12-19. T025 (живой dispatch) не
-выполнен — нужен запуск на машине владельца. Отличия от плана: вместо параметра `now`
+**Статус реализации**: T001–T025 выполнены 2026-12-19. T025 проверен вживую на
+`Srago1985/CI-CD-LORM-gatekeeper`: приложение запущено через uvicorn на временной БД и
+пройдено по HTTP. Три запуска `training-deploy.yml` (runs 50482536322, 50482588998,
+50482638176, все `success`): (1) ответ запуска через ~5,5 с с `running`, трекер довёл
+до `verified_success`; (2) выход оператора во время run → `awaiting_confirmation` с
+`resume_state = running`, уровень L4 сохранён, подтверждение другой сессией →
+`verified_success`; (3) остановка uvicorn во время run и новый запуск →
+`workflow_tracking_resumed`, затем `verified_success`. Инцидентов и понижений нет.
+Вместо `tests/test_github_live.py` использован отдельный сценарий: тот тест вызывает
+клиент GitHub напрямую и фоновое ожидание не проверяет. Отличия от плана: вместо параметра `now`
 шаги принимают функцию-часы `clock` (так тест может перевести время во время проверки
 артефакта); `GET /recommendations/{id}/decision` дополнительно отдаёт `execution_id`,
 чтобы страница находила операцию после перезагрузки или нового входа; подтверждение,
@@ -93,7 +101,7 @@
 - [X] T022 [P] README: раздел «Необязательный учебный GitHub workflow» — фоновое ожидание, `GK_WORKFLOW_TIMEOUT`/`GK_WORKFLOW_POLL_SECONDS`, подтверждение, перезапуск.
 - [X] T023 [P] `docs/HANDOFF.md`: пункт 3 «Таймаут workflow» закрыт фичей 004.
 - [X] T024 Полный прогон: `pytest`, `npm run build`, `npm run lint`.
-- [ ] T025 Живой прогон `GK_LIVE_GITHUB_DISPATCH=true` (`tests/test_github_live.py`) на учебном репозитории — opt-in, на машине владельца.
+- [X] T025 Живой прогон `GK_LIVE_GITHUB_DISPATCH=true` (`tests/test_github_live.py`) на учебном репозитории — opt-in, на машине владельца.
 
 ## Dependencies
 

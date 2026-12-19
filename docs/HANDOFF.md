@@ -122,7 +122,8 @@ LORM, явное одобрение, доказательства, аудит, �
 3. ~~**Таймаут workflow.**~~ Решено фичей 004 (`specs/004-background-workflow-wait`):
    ожидание в фоновом `WorkflowTracker`, срок от dispatch в SQLite (по умолчанию
    30 мин), продолжение после перезапуска, `awaiting_confirmation` вместо понижения,
-   если сессии запустившего оператора нет. Живой прогон dispatch (T025) не выполнен.
+   если сессии запустившего оператора нет. Проверено вживую (T025): обычный запуск,
+   выход оператора во время run и перезапуск приложения — все `verified_success`.
 4. ~~Мелочи~~ — исправлено: `update_sandbox`, `record_context`,
    `apply_sandbox_for_execution` и мёртвый режим `github` в `_apply_sandbox`
    удалены, тесты идут через `apply_workflow_sandbox`; `/audit` отдаёт
