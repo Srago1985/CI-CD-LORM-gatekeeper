@@ -1,7 +1,8 @@
 # CLAUDE.md
 
 Учебный CI/CD release gatekeeper по LORM (FastAPI + SQLite + React). Основная
-ветка разработки — `local-execution-authority` (в `main` кода нет).
+ветка — `main` (с 19.12.2026 в неё слита бывшая рабочая ветка
+`local-execution-authority`); изменения ведутся через ветки и PR в `main`.
 
 Текущее состояние, решения, найденные баги и открытые задачи:
 @docs/HANDOFF.md

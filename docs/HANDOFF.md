@@ -2,7 +2,7 @@
 
 Этот файл — резюме работы, сделанной в облачных сессиях Claude (проект
 «CI CD LORM Gatekeeper»), чтобы продолжить в Claude Code в VS Code без
-переноса истории чатов. Основная рабочая ветка — `local-execution-authority`.
+переноса истории чатов. Основная ветка — `main` (до 19.12.2026 работа шла в `local-execution-authority`).
 
 ## Что это за проект
 
@@ -21,7 +21,7 @@ LORM, явное одобрение, доказательства, аудит, �
 `specs/003-llm-agent-actions`. Команды Spec Kit лежат в `.github/skills/speckit-*`
 (настроены под Copilot; в Claude их шаги выполнялись вручную).
 
-## Что сделано (PR 1–4, все слиты в `local-execution-authority`)
+## Что сделано (PR 1–4 слиты в `local-execution-authority`, затем она слита в `main`)
 
 | PR | Что | Итог |
 |----|-----|------|
@@ -109,10 +109,12 @@ LORM, явное одобрение, доказательства, аудит, �
 ## Что осталось / открыто
 
 Из первого ревью кода не сделано:
-1. **Ветки.** Дефолтная `main` не содержит кода (там только `training-deploy.yml`
-   и `ref-test.yml`), у `local-execution-authority` нет общей истории с `main`,
-   PR в `main` открыть нельзя. Решить, какая ветка основная; прибрать
-   `ref-test.yml` и тег/ветку `gk-ref-identity-test-v1`.
+1. ~~**Ветки.**~~ Решено: `main` — основная; в неё слита `local-execution-authority`
+   (merge с `--allow-unrelated-histories`, история обеих сохранена, `training-deploy.yml`
+   совпадал побайтово), `ref-test.yml` удалён. Тег и ветка `gk-ref-identity-test-v1`
+   оставлены: на них ссылается `specs/001-release-gatekeeper/research.md` как на
+   доказательство эксперимента с выбором ref. Ветку `local-execution-authority`
+   можно удалить, когда она больше не нужна (и убрать её из `push` в `ci.yml`).
 2. ~~**Строгая проверка statuses.**~~ Исправлено: status блокируют только runs
    workflow из необязательного `workflow_id` проверки; статус без него считается
    внешним; статус `github-actions[bot]` без `workflow_id` отвергается конфигом.
@@ -137,8 +139,8 @@ LORM, явное одобрение, доказательства, аудит, �
 ## Как запускать на Windows (PowerShell, из корня репозитория)
 
 ```powershell
-git fetch origin local-execution-authority
-git checkout local-execution-authority
+git fetch origin
+git checkout main
 git pull
 
 cd frontend; npm ci; npm run build; cd ..        # без сборки приложение не стартует
