@@ -524,3 +524,32 @@ code {
   .btn-group { flex-direction: column; }
   .btn-group .btn { width: 100%; }
 }
+
+/* Feature 005: demo mode */
+.demo-banner {
+  background: #fef3c7;
+  color: #92400e;
+  border-bottom: 1px solid #fcd34d;
+  padding: 0.5rem 1.5rem;
+  font-size: 0.9rem;
+  text-align: center;
+}
+
+.demo-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.demo-table th,
+.demo-table td {
+  text-align: left;
+  padding: 0.4rem 0.5rem;
+  border-bottom: 1px solid var(--muted-bg);
+  vertical-align: middle;
+}
+
+.demo-table .btn {
+  padding: 0.25rem 0.6rem;
+  font-size: 0.85rem;
+}

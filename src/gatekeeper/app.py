@@ -234,6 +234,7 @@ def create_app(
             "repository": app_settings.repository,
             "environment": app_settings.environment,
             "workflow_dispatch_enabled": app_settings.workflow_dispatch_enabled,
+            "demo": app_settings.demo,
         }
 
     @app.post("/session")

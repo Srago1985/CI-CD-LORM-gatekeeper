@@ -8,7 +8,7 @@ const apiTarget = process.env.GK_API_URL ?? 'http://127.0.0.1:8000'
 
 // API paths share prefixes with SPA routes: `/audit` is API, `/audit/view` is a page.
 // Everything under these prefixes except `.../view` goes to the backend.
-const apiPaths = '^/(session|ui-context|analyses|recommendations|capabilities|audit|executions|sandbox|agent)(?!.*/view(\\?|$))'
+const apiPaths = '^/(session|ui-context|analyses|recommendations|capabilities|audit|executions|sandbox|agent|demo)(?!.*/view(\\?|$))'
 
 export default defineConfig({
   plugins: [react()],

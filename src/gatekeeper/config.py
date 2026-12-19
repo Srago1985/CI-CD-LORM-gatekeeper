@@ -36,6 +36,8 @@ class Settings:
     agent_task_timeout: int = 300
     agent_max_log_bytes: int = 65536
     agent_evidence_failure_limit: int = 3
+    # Feature 005: set only by gatekeeper.demo, never read from the environment.
+    demo: bool = False
 
     def __post_init__(self):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repository):
