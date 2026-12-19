@@ -8,16 +8,17 @@ version = "0.1.0"
 description = "Educational CI/CD release gatekeeper"
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi>=0.115",
+    # fastapi<=0.165.1 ломается с opentelemetry-api>=1.46 (сменился API логов
+    # в fastapi/telemetry/_asgi.py); в 0.165.2 есть совместимость с обоими.
+    "fastapi>=0.165.2",
     "httpx>=0.28",
-    # opentelemetry-api 1.46.0 изменила сигнатуру get_logger и ломает
-    # fastapi<=0.165.1 (fastapi/telemetry/_asgi.py); убрать после фикса FastAPI.
-    "opentelemetry-api<1.46",
     "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+# starlette.testclient использует httpx2 (с httpx — предупреждение об устаревании);
+# само приложение по-прежнему работает через httpx.
+dev = ["pytest>=8", "httpx2>=2"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

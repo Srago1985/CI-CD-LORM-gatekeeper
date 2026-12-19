@@ -2,17 +2,20 @@
 #    uv pip compile pyproject.toml --extra dev --universal --python-version 3.11 --annotation-style line -o constraints.txt
 annotated-doc==0.0.7      # via fastapi
 annotated-types==0.8.0    # via pydantic
-anyio==4.16.0             # via fastapi, httpx, starlette
+anyio==4.16.0             # via fastapi, httpx, httpx2, starlette
 certifi==2026.11.20       # via httpcore, httpx
 click==8.5.1              # via uvicorn
 colorama==0.4.6 ; sys_platform == 'win32'  # via pytest
 fastapi==0.168.3          # via lorm-gatekeeper (pyproject.toml)
-h11==0.16.0               # via httpcore, uvicorn
+h11==0.16.0               # via httpcore, httpcore2, uvicorn
 httpcore==1.0.9           # via httpx
+httpcore2==2.18.1 ; sys_platform != 'emscripten'  # via httpx2
 httpx==0.29.0             # via lorm-gatekeeper (pyproject.toml)
-idna==3.22                # via anyio, httpx
+httpx2==2.18.1            # via lorm-gatekeeper (pyproject.toml)
+httpx2-jsfetch==1.0 ; python_full_version >= '3.12' and sys_platform == 'emscripten'  # via httpx2
+idna==3.22                # via anyio, httpx, httpx2
 iniconfig==2.3.1          # via pytest
-opentelemetry-api==1.45.3  # via fastapi, lorm-gatekeeper (pyproject.toml)
+opentelemetry-api==1.46.2  # via fastapi
 packaging==26.4           # via pytest
 pluggy==1.7.0             # via pytest
 pydantic==2.14.4          # via fastapi
@@ -20,6 +23,7 @@ pydantic-core==2.50.5     # via pydantic
 pygments==2.21.0          # via pytest
 pytest==9.2.0             # via lorm-gatekeeper (pyproject.toml)
 starlette==1.11.1         # via fastapi
-typing-extensions==4.16.0  # via anyio, fastapi, opentelemetry-api, pydantic, pydantic-core, starlette, typing-inspection
+truststore==0.10.5 ; sys_platform != 'emscripten'  # via httpcore2, httpx2
+typing-extensions==4.16.0  # via anyio, fastapi, httpx2, opentelemetry-api, pydantic, pydantic-core, starlette, typing-inspection
 typing-inspection==0.4.5  # via fastapi, pydantic
 uvicorn==0.58.0           # via lorm-gatekeeper (pyproject.toml)

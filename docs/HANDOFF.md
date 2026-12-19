@@ -93,8 +93,8 @@ LORM, явное одобрение, доказательства, аудит, �
 
 ## Что проверено
 
-- `pytest`: 238 passed, 3 skipped (было 157 до PR 1); `npm run lint` и сборка
-  фронтенда проходят; CI «Tests» зелёный.
+- `pytest`: 253 passed, 6 skipped (пропущены opt-in live-тесты; было 157 до PR 1);
+  `npm run lint` и сборка фронтенда проходят; CI «Tests» зелёный.
 - **Живой GitHub (T040):** методы чтения агента на этом репозитории — список
   коммитов, снимок CI, хвост лога job, список runs. Ранее вживую проверены
   dispatch, immutable release и артефакт (`verified_success`).
@@ -118,22 +118,21 @@ LORM, явное одобрение, доказательства, аудит, �
    внешним; статус `github-actions[bot]` без `workflow_id` отвергается конфигом.
 3. **Таймаут workflow.** `GK_WORKFLOW_TIMEOUT` = 120 с: долгая очередь раннера
    → `unverifiable` → deploy падает до L3; ожидание синхронно держит HTTP-запрос.
-4. Мелочи: `update_sandbox`, `record_context`, `apply_sandbox_for_execution`
-   используются только в тестах и обходят проверки; в `list_audit` `action_id`
-   означает разные ID в разных событиях; CSRF-токен в `sessionStorage` (новая
-   вкладка → 403 на POST); у `npm run dev` нет прокси к API.
-5. Возможно, можно снять `opentelemetry-api<1.46`: резолвится fastapi 0.168.3,
-   а ломалось `fastapi<=0.165.1`. Также предупреждение Starlette про `httpx` →
-   `httpx2` в тестах.
+4. ~~Мелочи~~ — исправлено: `update_sandbox`, `record_context`,
+   `apply_sandbox_for_execution` и мёртвый режим `github` в `_apply_sandbox`
+   удалены, тесты идут через `apply_workflow_sandbox`; `/audit` отдаёт
+   `subject_type`/`subject_id` (рекомендация, одобрение, исполнение, задача или
+   артефакт агента), интерфейс подписывает их правильно; CSRF-токен выводится
+   HMAC из cookie сессии и возвращается `GET /session`, фронтенд держит его в
+   памяти (новая вкладка работает; сессии, созданные до этого, требуют
+   повторного входа); `npm run dev` проксирует API на `127.0.0.1:8000`
+   (`GK_API_URL`), подменяя Origin.
+5. ~~Зависимости~~ — исправлено: вместо `opentelemetry-api<1.46` требуется
+   `fastapi>=0.165.2` (проверено: 253 passed с `opentelemetry-api` 1.46.2);
+   `httpx2` добавлен в `dev` для `starlette.testclient`, предупреждение ушло.
 
 Локально у пользователя:
-- В основной папке есть **незакоммиченные правки** в `src/gatekeeper/app.py` и
-  `src/gatekeeper/storage.py` (происхождение не разбирали). Перед `git pull`
-  ветки `local-execution-authority` их нужно закоммитить, `git stash` или сбросить.
-- Папка worktree `D:\Tel-Ran\Project CI-CD\gatekeeper-pr4` не удалялась —
-  файл держал какой-то процесс. Найти через `resmon` → ЦП → «Связанные
-  дескрипторы» → `gatekeeper-pr4`, либо перезагрузить и удалить; затем
-  `git worktree prune` из основной папки.
+- Незакоммиченных правок и worktree `gatekeeper-pr4` больше нет (проверено 19.12.2026).
 
 ## Как запускать на Windows (PowerShell, из корня репозитория)
 
