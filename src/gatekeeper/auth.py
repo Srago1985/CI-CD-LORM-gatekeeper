@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import secrets
@@ -29,6 +30,17 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def csrf_for(session: str) -> str:
+    """CSRF token bound to the session cookie.
+
+    Deriving it from the HttpOnly session token lets every tab of the same
+    session get the token back from GET /session, while a page from another
+    origin can neither read the cookie nor the response.
+    """
+    digest = hmac.new(session.encode(), b"gatekeeper-csrf", hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+
+
 def login(storage: Storage, name: str, password: str) -> tuple[str, str] | None:
     operator = storage.get_operator(name)
     if operator is None or not operator["active"]:
@@ -36,7 +48,7 @@ def login(storage: Storage, name: str, password: str) -> tuple[str, str] | None:
     if not verify_password(password, operator["password_hash"]):
         return None
     session = secrets.token_urlsafe(32)
-    csrf = secrets.token_urlsafe(32)
+    csrf = csrf_for(session)
     storage.create_session(name, token_hash(session), token_hash(csrf), int(time.time()) + SESSION_SECONDS)
     return session, csrf
 

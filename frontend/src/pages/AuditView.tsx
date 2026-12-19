@@ -15,6 +15,19 @@ interface RecommendationSummary {
   facts?: string[]
 }
 
+const SUBJECT_LABELS: Record<string, string> = {
+  recommendation: 'Рекомендация',
+  approval: 'Одобрение',
+  execution: 'Исполнение',
+  agent_task: 'Задача агента',
+  agent_artifact: 'Артефакт агента',
+}
+
+function subjectLabel(event: AuditEvent): string {
+  const label = event.subject_type ? SUBJECT_LABELS[event.subject_type] : undefined
+  return label && event.subject_id !== null ? `${label} #${event.subject_id}` : `Объект: ${event.action_id}`
+}
+
 export function AuditView() {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
@@ -97,7 +110,7 @@ export function AuditView() {
                   <span>Время: {event.timestamp}</span>
                   <span>Участник: <b>{event.actor}</b></span>
                   <span>Результат: {severityBadge(event.result)}</span>
-                  {event.action_id && <span>Решение: {event.action_id}</span>}
+                  {event.action_id && <span>{subjectLabel(event)}</span>}
                 </div>
                 {snapshot.repository && (
                   <div style={{ marginTop: '0.35rem', fontSize: '0.85rem', color: 'var(--muted)' }}>

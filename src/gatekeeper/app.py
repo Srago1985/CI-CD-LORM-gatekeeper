@@ -14,7 +14,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from gatekeeper.agent.llm import AgentModel, OllamaAgentModel
 from gatekeeper.agent.runner import AgentRunner
 from gatekeeper.agent.watcher import AgentWatcher
-from gatekeeper.auth import SESSION_SECONDS, current_operator, login, require_csrf, token_hash
+from gatekeeper.auth import SESSION_SECONDS, csrf_for, current_operator, login, require_csrf, token_hash
 from gatekeeper.analysis import LocalExplainer
 from gatekeeper.authorization import AuthorizationDenied
 from gatekeeper.config import Settings
@@ -236,7 +236,8 @@ def create_app(
 
     @app.get("/session")
     def session_info(request: Request):
-        return {"name": current_operator(request)["name"]}
+        operator = current_operator(request)
+        return {"name": operator["name"], "csrf_token": csrf_for(request.cookies["gatekeeper_session"])}
 
     @app.post("/session/logout")
     def logout(request: Request, response: Response):

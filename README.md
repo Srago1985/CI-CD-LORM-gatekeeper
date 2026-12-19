@@ -99,6 +99,10 @@ python -m venv .venv
 заголовка (нужен [uv](https://docs.astral.sh/uv/)).
 Проверка фронтенда: `npm run lint` в `frontend/`.
 
+Для разработки интерфейса: запустите backend (uvicorn на `127.0.0.1:8000`, см. ниже),
+затем `npm run dev` в `frontend/`. Vite проксирует запросы API на backend; другой
+адрес backend задаётся переменной `GK_API_URL`.
+
 Для запуска необходимо задать локальные переменные окружения:
 
 ```powershell

@@ -341,7 +341,7 @@ def verifying_deployment(client, settings):
 
 def test_sandbox_application_is_atomic_and_cannot_be_repeated(client, settings):
     storage, execution_id, snapshot, session_hash = verifying_deployment(client, settings)
-    storage.apply_sandbox_for_execution(execution_id, "operator", session_hash, snapshot, 0)
+    storage.apply_workflow_sandbox(execution_id, "operator", session_hash, snapshot, 0)
     with sqlite3.connect(settings.database) as db:
         assert db.execute("SELECT deployed_sha, health_status, revision FROM sandbox").fetchone() == (
             SHA, "unverified", 1,
@@ -350,10 +350,10 @@ def test_sandbox_application_is_atomic_and_cannot_be_repeated(client, settings):
             "sandbox_applied", SHA,
         )
         assert db.execute(
-            "SELECT COUNT(*) FROM audit_events WHERE type = 'sandbox_applied'"
+            "SELECT COUNT(*) FROM audit_events WHERE type = 'local_sandbox_applied'"
         ).fetchone()[0] == 1
     with pytest.raises(AuthorizationDenied):
-        storage.apply_sandbox_for_execution(execution_id, "operator", session_hash, snapshot, 1)
+        storage.apply_workflow_sandbox(execution_id, "operator", session_hash, snapshot, 1)
 
 
 @pytest.mark.parametrize("change", ["ci", "revision", "session", "capability"])
@@ -370,7 +370,7 @@ def test_sandbox_application_rechecks_authorization_and_context(client, settings
         observation = replace(snapshot.observations[0], attempt=99)
         snapshot = replace(snapshot, observations=(observation,))
     with pytest.raises(AuthorizationDenied):
-        storage.apply_sandbox_for_execution(execution_id, "operator", session_hash, snapshot, 0)
+        storage.apply_workflow_sandbox(execution_id, "operator", session_hash, snapshot, 0)
     with sqlite3.connect(settings.database) as db:
         assert db.execute("SELECT deployed_sha FROM sandbox").fetchone()[0] is None
         assert db.execute("SELECT state FROM executions").fetchone()[0] == "verifying"
@@ -406,7 +406,7 @@ def test_sandbox_application_requires_verifying_deployment_and_run_id(client, se
             else:
                 db.execute("UPDATE executions SET github_run_id = NULL WHERE id = ?", (execution_id,))
     with pytest.raises(AuthorizationDenied):
-        storage.apply_sandbox_for_execution(execution_id, "operator", session_hash, snapshot, 0)
+        storage.apply_workflow_sandbox(execution_id, "operator", session_hash, snapshot, 0)
     with sqlite3.connect(settings.database) as db:
         assert db.execute("SELECT deployed_sha, revision FROM sandbox").fetchone() == (None, 0)
 
@@ -416,7 +416,7 @@ def test_sandbox_application_is_single_use_under_concurrency(client, settings):
 
     def attempt():
         try:
-            storage.apply_sandbox_for_execution(execution_id, "operator", session_hash, snapshot, 0)
+            storage.apply_workflow_sandbox(execution_id, "operator", session_hash, snapshot, 0)
             return True
         except AuthorizationDenied:
             return False
@@ -433,10 +433,10 @@ def test_sandbox_application_rolls_back_if_audit_fails(client, settings):
     with sqlite3.connect(settings.database) as db:
         db.execute(
             "CREATE TRIGGER reject_sandbox BEFORE INSERT ON audit_events "
-            "WHEN NEW.type = 'sandbox_applied' BEGIN SELECT RAISE(ABORT, 'no audit'); END"
+            "WHEN NEW.type = 'local_sandbox_applied' BEGIN SELECT RAISE(ABORT, 'no audit'); END"
         )
     with pytest.raises(sqlite3.IntegrityError):
-        storage.apply_sandbox_for_execution(execution_id, "operator", session_hash, snapshot, 0)
+        storage.apply_workflow_sandbox(execution_id, "operator", session_hash, snapshot, 0)
     with sqlite3.connect(settings.database) as db:
         assert db.execute("SELECT deployed_sha, revision FROM sandbox").fetchone() == (None, 0)
         assert db.execute("SELECT state, actual_sha FROM executions").fetchone() == ("verifying", None)

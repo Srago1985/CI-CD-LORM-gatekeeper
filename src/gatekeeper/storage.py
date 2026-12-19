@@ -30,6 +30,27 @@ def reject_agent_actor(actor: str) -> None:
         raise AuthorizationDenied("This action requires a human operator")
 
 
+# action_id of an audit event names the object the event is about. A bare
+# number is a recommendation id (the original format); other objects carry a
+# prefix. Unknown values are reported as they are, without guessing.
+AUDIT_SUBJECT_PREFIXES = {
+    "approval": "approval",
+    "execution": "execution",
+    "agent-task": "agent_task",
+    "agent-artifact": "agent_artifact",
+}
+
+
+def audit_subject(action_id: str | None) -> tuple[str | None, int | None]:
+    if action_id is None:
+        return None, None
+    if action_id.isdecimal():
+        return "recommendation", int(action_id)
+    prefix, _, number = action_id.partition(":")
+    if prefix in AUDIT_SUBJECT_PREFIXES and number.isdecimal():
+        return AUDIT_SUBJECT_PREFIXES[prefix], int(number)
+    return "unknown", None
+
 class Storage(AgentStoreMixin):
     def __init__(self, path: Path):
         self.path = path
@@ -215,58 +236,6 @@ class Storage(AgentStoreMixin):
                 "SELECT name, password_hash, active FROM operators WHERE name = ?", (name,)
             ).fetchone()
             return dict(row) if row else None
-
-    def record_context(self, repository: str, commit_sha: str, environment: str, actor: str) -> int:
-        if not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
-            raise ValueError("A full lowercase commit SHA is required")
-        with self.connect() as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            scope = db.execute("SELECT repository, environment FROM project_scope WHERE id = 1").fetchone()
-            if scope is None or repository != scope["repository"] or environment != scope["environment"]:
-                raise DecisionConflict("Release context does not match the configured scope")
-            db.execute(
-                "INSERT OR IGNORE INTO release_contexts (repository, commit_sha, environment) "
-                "VALUES (?, ?, ?)",
-                (repository, commit_sha, environment),
-            )
-            row = db.execute(
-                "SELECT id FROM release_contexts WHERE repository = ? "
-                "AND commit_sha = ? AND environment = ?",
-                (repository, commit_sha, environment),
-            ).fetchone()
-            db.execute(
-                "INSERT INTO audit_events (actor, action_id, type, evidence, result) "
-                "VALUES (?, ?, 'context_recorded', ?, 'success')",
-                (actor, str(row["id"]), f"{repository} {commit_sha} {environment}"),
-            )
-            return row["id"]
-
-    def update_sandbox(
-        self, environment: str, commit_sha: str, health: str, expected_revision: int, actor: str
-    ) -> int:
-        if not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
-            raise ValueError("A full lowercase commit SHA is required")
-        if health not in {"healthy", "unhealthy"}:
-            raise ValueError("Invalid sandbox health")
-        with self.connect() as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            result = db.execute(
-                """UPDATE sandbox SET deployed_sha = ?, health_status = ?, revision = revision + 1
-                   WHERE environment = ? AND revision = ?""",
-                (commit_sha, health, environment, expected_revision),
-            )
-            if result.rowcount != 1:
-                raise ValueError("Sandbox missing or revision changed")
-            db.execute(
-                "INSERT INTO audit_events (actor, type, evidence, result) VALUES (?, ?, ?, ?)",
-                (
-                    actor,
-                    "sandbox_updated",
-                    json.dumps({"environment": environment, "sha": commit_sha, "revision": expected_revision + 1}),
-                    health,
-                ),
-            )
-            return expected_revision + 1
 
     def initialize_sandbox(
         self, recommendation_id: int, actor: str, session_hash: str, snapshot: "Snapshot",
@@ -461,6 +430,7 @@ class Storage(AgentStoreMixin):
                 recommendation_json = event.pop("recommendation_json")
                 event["snapshot"] = json.loads(snapshot_json) if snapshot_json else None
                 event["recommendation"] = json.loads(recommendation_json) if recommendation_json else None
+                event["subject_type"], event["subject_id"] = audit_subject(event["action_id"])
                 events.append(event)
             return {"events": events, "next_after_id": events[-1]["id"] if has_more else None}
 
@@ -748,22 +718,13 @@ class Storage(AgentStoreMixin):
         if denial is not None:
             raise AuthorizationDenied(denial)
 
-    def apply_sandbox_for_execution(
-        self, execution_id: int, actor: str, session_hash: str,
-        snapshot: "Snapshot", expected_revision: int,
-    ) -> None:
-        self._apply_sandbox(
-            execution_id, actor, session_hash, snapshot, expected_revision,
-            expected_state="verifying", local=False,
-        )
-
     def apply_local_sandbox(
         self, execution_id: int, actor: str, session_hash: str,
         snapshot: "Snapshot", expected_revision: int,
     ) -> None:
         self._apply_sandbox(
             execution_id, actor, session_hash, snapshot, expected_revision,
-            expected_state="reserved", local=True,
+            expected_state="reserved",
         )
 
     def apply_workflow_sandbox(
@@ -772,12 +733,12 @@ class Storage(AgentStoreMixin):
     ) -> None:
         self._apply_sandbox(
             execution_id, actor, session_hash, snapshot, expected_revision,
-            expected_state="verifying", local=True,
+            expected_state="verifying",
         )
 
     def _apply_sandbox(
         self, execution_id: int, actor: str, session_hash: str,
-        snapshot: "Snapshot", expected_revision: int, *, expected_state: str, local: bool,
+        snapshot: "Snapshot", expected_revision: int, *, expected_state: str,
     ) -> None:
         if type(expected_revision) is not int or expected_revision < 0:
             raise ValueError("Invalid sandbox revision")
@@ -789,16 +750,14 @@ class Storage(AgentStoreMixin):
             if denial is None:
                 if execution is None:
                     raise RuntimeError("Authorized execution is missing")
-                if execution["action"] != "deploy" and not (local and execution["action"] == "rollback"):
+                if execution["action"] not in {"deploy", "rollback"}:
                     denial = "Only a deployment can update the sandbox"
                 elif expected_state == "verifying" and execution["action"] != "deploy":
                     denial = "Workflow-backed execution supports deployment only"
-                elif local and expected_state == "reserved" and execution["github_run_id"] is not None:
+                elif expected_state == "reserved" and execution["github_run_id"] is not None:
                     denial = "Local deployment cannot have a GitHub run"
-                elif local and expected_state == "verifying" and execution["github_run_id"] is None:
+                elif expected_state == "verifying" and execution["github_run_id"] is None:
                     denial = "Workflow-backed deployment requires a recorded GitHub run"
-                elif not local and execution["github_run_id"] is None:
-                    denial = "Deployment requires a recorded GitHub run"
             if denial is None and execution is not None and execution["action"] == "rollback":
                 sandbox = db.execute(
                     "SELECT deployed_sha, revision FROM sandbox WHERE environment = ?",
@@ -838,7 +797,7 @@ class Storage(AgentStoreMixin):
                 db.execute(
                     """UPDATE executions SET state = 'sandbox_applied', actual_sha = ?,
                               sandbox_revision = ?, execution_mode = ? WHERE id = ?""",
-                    (execution["commit_sha"], expected_revision + 1, "local" if local else "github", execution_id),
+                    (execution["commit_sha"], expected_revision + 1, "local", execution_id),
                 )
                 evidence = json.dumps({
                     "execution_id": execution_id, "environment": execution["environment"],
@@ -848,7 +807,7 @@ class Storage(AgentStoreMixin):
                 db.execute(
                     "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
                     (actor, str(execution["recommendation_id"]),
-                     "local_sandbox_applied" if local else "sandbox_applied", evidence, "unverified"),
+                     "local_sandbox_applied", evidence, "unverified"),
                 )
                 if execution["action"] == "rollback":
                     db.execute(

@@ -12,8 +12,8 @@ import type {
   SandboxInit,
 } from './types'
 
-const CSRF_KEY = 'gatekeeper_csrf'
-const SESSION_NAME_KEY = 'gatekeeper_name'
+// The CSRF token lives only in memory: every tab gets it from GET /session.
+let csrf: string | null = null
 
 export interface UiContext {
   repository: string
@@ -26,14 +26,11 @@ export async function getUiContext(): Promise<UiContext> {
 }
 
 function csrfToken(): string | null {
-  if (typeof sessionStorage === 'undefined') return null
-  return sessionStorage.getItem(CSRF_KEY)
+  return csrf
 }
 
 function setCsrfToken(token: string | null) {
-  if (typeof sessionStorage === 'undefined') return
-  if (token) sessionStorage.setItem(CSRF_KEY, token)
-  else sessionStorage.removeItem(CSRF_KEY)
+  csrf = token
 }
 
 async function json<T>(input: RequestInfo | URL, init: RequestInit = {}): Promise<T> {
@@ -92,19 +89,19 @@ export async function login(name: string, password: string): Promise<LoginResult
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name, password }),
   })
-  if (result.csrf_token) setCsrfToken(result.csrf_token)
-  if (result.name) sessionStorage.setItem(SESSION_NAME_KEY, result.name)
+  setCsrfToken(result.csrf_token)
   return result
 }
 
 export async function logout(): Promise<void> {
   await json('/session/logout', { method: 'POST' })
   setCsrfToken(null)
-  sessionStorage.removeItem(SESSION_NAME_KEY)
 }
 
 export async function getSession(): Promise<{ name: string }> {
-  return json<{ name: string }>('/session')
+  const result = await json<LoginResult>('/session')
+  setCsrfToken(result.csrf_token)
+  return { name: result.name }
 }
 
 export interface AnalysisRequest {
@@ -243,6 +240,8 @@ export interface AuditEvent {
   timestamp: string
   actor: string
   action_id: string | null
+  subject_type: 'recommendation' | 'approval' | 'execution' | 'agent_task' | 'agent_artifact' | 'unknown' | null
+  subject_id: number | null
   type: string
   evidence: string
   result: string

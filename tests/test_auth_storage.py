@@ -57,6 +57,17 @@ def test_invalid_session_and_csrf_rejected(client):
     assert client.get("/session").status_code == 401
 
 
+def test_new_tab_recovers_csrf_token_from_session(client):
+    first = login(client).json()["csrf_token"]
+    # A new tab has the cookie but not the token from the login response.
+    recovered = client.get("/session").json()["csrf_token"]
+    assert recovered == first
+    assert client.post("/session/logout", headers={"X-CSRF-Token": recovered}).status_code == 200
+    second = login(client).json()["csrf_token"]
+    assert second != first
+    assert client.post("/session/logout", headers={"X-CSRF-Token": first}).status_code == 403
+
+
 def test_deactivated_operator_loses_existing_session(client, settings):
     assert login(client).status_code == 200
     with sqlite3.connect(settings.database) as db:
@@ -92,39 +103,6 @@ def test_session_and_audit_are_atomic(settings):
         storage.create_session("operator", "session-hash", "csrf-hash", 9999999999)
     with sqlite3.connect(settings.database) as db:
         assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
-
-
-def test_context_and_audit_are_atomic(settings):
-    storage = Storage(settings.database)
-    storage.initialize(settings)
-    with sqlite3.connect(settings.database) as db:
-        db.execute(
-            "CREATE TRIGGER reject_audit BEFORE INSERT ON audit_events "
-            "BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END"
-        )
-    with pytest.raises(sqlite3.IntegrityError):
-        storage.record_context("example/training", "a" * 40, "training", "operator")
-    with sqlite3.connect(settings.database) as db:
-        assert db.execute("SELECT COUNT(*) FROM release_contexts").fetchone()[0] == 0
-
-
-def test_sandbox_update_requires_current_revision_and_audit(settings):
-    storage = Storage(settings.database)
-    storage.initialize(settings)
-    assert storage.update_sandbox("training", "a" * 40, "healthy", 0, "operator") == 1
-    with pytest.raises(ValueError, match="revision"):
-        storage.update_sandbox("training", "b" * 40, "healthy", 0, "operator")
-    with sqlite3.connect(settings.database) as db:
-        db.execute(
-            "CREATE TRIGGER reject_audit BEFORE INSERT ON audit_events "
-            "BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END"
-        )
-    with pytest.raises(sqlite3.IntegrityError):
-        storage.update_sandbox("training", "b" * 40, "healthy", 1, "operator")
-    with sqlite3.connect(settings.database) as db:
-        assert db.execute(
-            "SELECT deployed_sha, health_status, revision FROM sandbox"
-        ).fetchone() == ("a" * 40, "healthy", 1)
 
 
 def test_storage_failure_is_not_reported_as_success(client, settings):
