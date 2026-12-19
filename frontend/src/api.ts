@@ -165,6 +165,10 @@ export async function getExecution(executionId: number): Promise<Execution | nul
   return json<Execution | null>(`/executions/${executionId}`)
 }
 
+export async function confirmExecution(executionId: number): Promise<Execution> {
+  return json<Execution>(`/executions/${executionId}/confirm`, { method: 'POST' })
+}
+
 export interface ResolveRequest {
   reason: string
   acknowledged: true

@@ -119,8 +119,10 @@ LORM, явное одобрение, доказательства, аудит, �
 2. ~~**Строгая проверка statuses.**~~ Исправлено: status блокируют только runs
    workflow из необязательного `workflow_id` проверки; статус без него считается
    внешним; статус `github-actions[bot]` без `workflow_id` отвергается конфигом.
-3. **Таймаут workflow.** `GK_WORKFLOW_TIMEOUT` = 120 с: долгая очередь раннера
-   → `unverifiable` → deploy падает до L3; ожидание синхронно держит HTTP-запрос.
+3. ~~**Таймаут workflow.**~~ Решено фичей 004 (`specs/004-background-workflow-wait`):
+   ожидание в фоновом `WorkflowTracker`, срок от dispatch в SQLite (по умолчанию
+   30 мин), продолжение после перезапуска, `awaiting_confirmation` вместо понижения,
+   если сессии запустившего оператора нет. Живой прогон dispatch (T025) не выполнен.
 4. ~~Мелочи~~ — исправлено: `update_sandbox`, `record_context`,
    `apply_sandbox_for_execution` и мёртвый режим `github` в `_apply_sandbox`
    удалены, тесты идут через `apply_workflow_sandbox`; `/audit` отдаёт

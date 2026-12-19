@@ -109,7 +109,7 @@ def workflow_setup(settings):
     )
     github = WorkflowGitHub()
     with TestClient(
-        create_app(settings, github=github),
+        create_app(settings, github=github, start_background_threads=False),
         base_url="http://localhost", client=("127.0.0.1", 50000),
     ) as client:
         login = client.post("/session", json={"name": "operator", "password": "a-test-only-password"}).json()
@@ -254,6 +254,19 @@ def workflow_body(approval):
     return {"approval_id": approval, "mode": "github_workflow", "workflow_ref_risk_acknowledged": True}
 
 
+def run_workflow(client, headers, approval):
+    """Start a workflow execution and let the tracker take one cycle if it is still running.
+
+    WorkflowGitHub reports the run as queued on the first poll, like GitHub right
+    after dispatch, so the request itself returns running (feature 004).
+    """
+    response = client.post("/executions", headers=headers, json=workflow_body(approval))
+    if response.status_code == 200 and response.json()["state"] == "running":
+        client.app.state.workflow_tracker.tick()
+        return client.get(f"/executions/{response.json()['id']}")
+    return response
+
+
 def test_workflow_deploy_requires_explicit_risk_acknowledgement_and_is_local(workflow_setup):
     client, settings, github, headers = workflow_setup
     promote(client, settings, headers, "deploy")
@@ -262,7 +275,7 @@ def test_workflow_deploy_requires_explicit_risk_acknowledgement_and_is_local(wor
         "approval_id": approval, "mode": "github_workflow",
     }).status_code == 400
     assert github.dispatches == 0
-    response = client.post("/executions", headers=headers, json=workflow_body(approval))
+    response = run_workflow(client, headers, approval)
     assert response.status_code == 200
     assert response.json()["state"] == "verified_success"
     assert response.json()["github_run_id"] == 123
@@ -278,9 +291,7 @@ def test_workflow_deployment_retains_separately_approved_local_rollback(workflow
     promote(client, settings, headers, "deploy")
     promote(client, settings, headers, "rollback")
     deploy = approve(client, headers)
-    assert client.post("/executions", headers=headers, json=workflow_body(deploy)).json()["state"] == (
-        "verified_success"
-    )
+    assert run_workflow(client, headers, deploy).json()["state"] == "verified_success"
     rollback = approve(client, headers, BASELINE, "rollback")
     assert client.post("/executions", headers=headers, json=workflow_body(rollback)).status_code == 409
     assert github.dispatches == 1
@@ -316,7 +327,7 @@ def test_workflow_dispatch_requires_baseline(settings):
     )
     github = WorkflowGitHub()
     with TestClient(
-        create_app(settings, github=github),
+        create_app(settings, github=github, start_background_threads=False),
         base_url="http://localhost", client=("127.0.0.1", 50000),
     ) as client:
         login = client.post("/session", json={"name": "operator", "password": "a-test-only-password"}).json()
@@ -337,7 +348,7 @@ def test_workflow_failure_never_changes_local_state(workflow_setup, outcome, sta
     promote(client, settings, headers, "deploy")
     approval = approve(client, headers)
     github.outcome = outcome
-    response = client.post("/executions", headers=headers, json=workflow_body(approval))
+    response = run_workflow(client, headers, approval)
     assert response.status_code == 200
     assert response.json()["state"] == state
     assert github.dispatches == 1
@@ -353,7 +364,7 @@ def test_workflow_deploy_detects_ci_changes_before_and_after_local_action(workfl
     approval = approve(client, headers)
     github.calls = 0
     github.change_on = {changed_at}
-    response = client.post("/executions", headers=headers, json=workflow_body(approval))
+    response = run_workflow(client, headers, approval)
     assert response.status_code == 200
     assert response.json()["state"] == state
     with sqlite3.connect(settings.database) as db:
@@ -394,7 +405,7 @@ def test_workflow_storage_failure_after_dispatch_is_incident_and_demotes(workflo
     promote(client, settings, headers, "deploy")
     approval = approve(client, headers)
     reject_audit(settings, event)
-    response = client.post("/executions", headers=headers, json=workflow_body(approval))
+    response = run_workflow(client, headers, approval)
     assert response.status_code == 200
     assert response.json()["state"] == "incident"
     assert github.dispatches == 1
@@ -438,7 +449,7 @@ def test_workflow_verification_conflict_after_local_action_is_incident(workflow_
         raise DecisionConflict("Execution is not an applied local operation")
 
     monkeypatch.setattr(storage, "verify_local_sandbox", conflict)
-    response = client.post("/executions", headers=headers, json=workflow_body(approval))
+    response = run_workflow(client, headers, approval)
     assert response.status_code == 200
     assert response.json()["state"] == "incident"
     row = execution_row(settings)
@@ -475,7 +486,12 @@ def test_workflow_incident_recording_failure_keeps_operation_unresolved(workflow
     promote(client, settings, headers, "deploy")
     approval = approve(client, headers)
     reject_audit(settings, "workflow_verified", "execution_incident")
-    assert client.post("/executions", headers=headers, json=workflow_body(approval)).status_code == 503
+    # The request returns while the run is queued; the tracker then fails to record
+    # both the verification and the incident and leaves the operation unfinished.
+    response = client.post("/executions", headers=headers, json=workflow_body(approval))
+    assert response.status_code == 200
+    assert response.json()["state"] == "running"
+    client.app.state.workflow_tracker.tick()
     row = execution_row(settings)
     assert row["state"] == "running"
     assert row["sandbox"] == (BASELINE, "healthy")
