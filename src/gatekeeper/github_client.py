@@ -68,6 +68,27 @@ class GitHubWorkflowObserver(GitHubObserver, Protocol):
     def verify_workflow_artifact(self, run_id: int, operation_id: int, commit_sha: str) -> None: ...
 
 
+@runtime_checkable
+class GitHubAgentReader(GitHubObserver, Protocol):
+    """Read-only GitHub access used by the LLM agent. Nothing here writes to GitHub."""
+
+    def list_recent_commits(self, branch: str, limit: int) -> list[str]: ...
+    def job_logs(self, job_id: int, max_bytes: int) -> str: ...
+    def list_workflow_runs(self, workflow: str, created_after: str) -> list[dict]: ...
+
+
+def _trusted_log_location(location: str | None) -> bool:
+    if not location:
+        return False
+    url = urlsplit(location)
+    host = (url.hostname or "").lower()
+    return (
+        url.scheme == "https" and url.username is None and url.password is None
+        and url.port in (None, 443)
+        and (host.endswith(".blob.core.windows.net") or host.endswith(".actions.githubusercontent.com"))
+    )
+
+
 class GitHubClient:
     def __init__(
         self, repository: str, environment: str, token: str,
@@ -260,6 +281,80 @@ class GitHubClient:
             raise GitHubUnavailable("Workflow result artifact is unavailable or invalid") from exc
         if result != {"operation_id": str(operation_id), "commit_sha": commit_sha}:
             raise GitHubUnavailable("Workflow result artifact does not match the operation")
+
+    def list_recent_commits(self, branch: str, limit: int) -> list[str]:
+        if not re.fullmatch(r"[A-Za-z0-9_.-][A-Za-z0-9_./-]*", branch) or ".." in branch or not 1 <= limit <= 100:
+            raise ValueError("Invalid branch or limit")
+        try:
+            response = self._http.get(
+                f"https://api.github.com/repos/{self.repository}/commits",
+                params={"sha": branch, "per_page": limit}, headers=self._headers(), follow_redirects=False,
+            )
+            response.raise_for_status()
+            body = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise GitHubUnavailable("GitHub commits are unavailable") from exc
+        if not isinstance(body, list):
+            raise GitHubUnavailable("GitHub returned an invalid commit list")
+        shas = [item.get("sha") for item in body if isinstance(item, dict)]
+        if len(shas) != len(body) or not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in shas):
+            raise GitHubUnavailable("GitHub returned an invalid commit list")
+        return shas
+
+    def job_logs(self, job_id: int, max_bytes: int) -> str:
+        """Return the tail of a GitHub Actions job log (read-only)."""
+        if type(job_id) is not int or job_id <= 0 or not 1 <= max_bytes <= 1_048_576:
+            raise ValueError("Invalid job log request")
+        try:
+            response = self._http.get(
+                f"https://api.github.com/repos/{self.repository}/actions/jobs/{job_id}/logs",
+                headers=self._headers(), follow_redirects=False,
+            )
+            if response.status_code == 200:
+                # Некоторые прокси сами следуют редиректу GitHub; ответ всё равно пришёл
+                # от api.github.com, поэтому берём его хвост.
+                return response.content[-max_bytes:].decode("utf-8", errors="replace")
+            if response.status_code != 302 or not _trusted_log_location(response.headers.get("location")):
+                raise GitHubUnavailable("Job log location is missing or not trusted")
+            # The signed URL must not receive the GitHub token.
+            request = self._http.build_request("GET", response.headers["location"])
+            request.headers.pop("Authorization", None)
+            download = self._http.send(request, stream=True, follow_redirects=False)
+            tail = bytearray()
+            try:
+                download.raise_for_status()
+                for chunk in download.iter_bytes():
+                    tail.extend(chunk)
+                    if len(tail) > max_bytes:
+                        del tail[: len(tail) - max_bytes]
+            finally:
+                download.close()
+        except httpx.HTTPError as exc:
+            raise GitHubUnavailable("Job log is unavailable") from exc
+        return tail.decode("utf-8", errors="replace")
+
+    def list_workflow_runs(self, workflow: str, created_after: str) -> list[dict]:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", workflow) or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z", created_after
+        ):
+            raise ValueError("Invalid workflow run query")
+        try:
+            response = self._http.get(
+                f"https://api.github.com/repos/{self.repository}/actions/workflows/{workflow}/runs",
+                params={"event": "workflow_dispatch", "created": f">={created_after[:19]}Z", "per_page": 50},
+                headers=self._headers(), follow_redirects=False,
+            )
+            response.raise_for_status()
+            body = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise GitHubUnavailable("GitHub workflow runs are unavailable") from exc
+        runs = body.get("workflow_runs") if isinstance(body, dict) else None
+        if not isinstance(runs, list) or not all(isinstance(run, dict) for run in runs):
+            raise GitHubUnavailable("GitHub returned an invalid workflow run list")
+        return [
+            {key: run.get(key) for key in ("id", "display_title", "head_sha", "status", "conclusion", "created_at", "event")}
+            for run in runs
+        ]
 
     def _pages(self, path: str, key: str | None = None, params: dict | None = None) -> list[dict]:
         items: list[dict] = []

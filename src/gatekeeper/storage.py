@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator
 
+from gatekeeper.agent.store import AGENT_SCHEMA, AgentStoreMixin
 from gatekeeper.authorization import AuthorizationDenied
 
 if TYPE_CHECKING:
@@ -20,7 +21,16 @@ class DecisionConflict(ValueError):
     pass
 
 
-class Storage:
+AGENT_ACTOR_PREFIX = "agent:"
+
+
+def reject_agent_actor(actor: str) -> None:
+    """Human decisions are never accepted from the agent, whatever reaches this method."""
+    if not isinstance(actor, str) or actor.startswith(AGENT_ACTOR_PREFIX) or actor == "system":
+        raise AuthorizationDenied("This action requires a human operator")
+
+
+class Storage(AgentStoreMixin):
     def __init__(self, path: Path):
         self.path = path
 
@@ -107,7 +117,7 @@ class Storage:
                     actual_sha TEXT, outcome TEXT, sandbox_revision INTEGER, execution_mode TEXT,
                     timestamp TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
                 );
-                """
+                """ + AGENT_SCHEMA
             )
             with db:
                 db.execute("BEGIN IMMEDIATE")
@@ -116,6 +126,21 @@ class Storage:
                     db.execute("ALTER TABLE executions ADD COLUMN sandbox_revision INTEGER")
                 if "execution_mode" not in columns:
                     db.execute("ALTER TABLE executions ADD COLUMN execution_mode TEXT")
+                recommendation_columns = {row["name"] for row in db.execute("PRAGMA table_info(recommendations)")}
+                if "origin" not in recommendation_columns:
+                    db.execute(
+                        "ALTER TABLE recommendations ADD COLUMN origin TEXT NOT NULL DEFAULT 'operator' "
+                        "CHECK (origin IN ('operator', 'agent'))"
+                    )
+                if "agent_task_id" not in recommendation_columns:
+                    db.execute("ALTER TABLE recommendations ADD COLUMN agent_task_id INTEGER REFERENCES agent_tasks(id)")
+                if "dedupe_key" not in recommendation_columns:
+                    db.execute("ALTER TABLE recommendations ADD COLUMN dedupe_key TEXT")
+                db.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS recommendations_agent_dedupe "
+                    "ON recommendations(dedupe_key) WHERE dedupe_key IS NOT NULL"
+                )
+                self._initialize_agent(db, settings)
                 operators = db.execute("SELECT name FROM operators").fetchall()
                 if not operators:
                     db.execute(
@@ -247,6 +272,7 @@ class Storage:
         self, recommendation_id: int, actor: str, session_hash: str, snapshot: "Snapshot",
         *, commit_sha: str, environment: str, fingerprint: str,
     ) -> dict:
+        reject_agent_actor(actor)
         from gatekeeper.analysis import recommend
 
         with self.connect() as db, db:
@@ -311,7 +337,15 @@ class Storage:
             )
             return {"environment": environment, "deployed_sha": commit_sha, "revision": 1}
 
-    def save_analysis(self, snapshot: "Snapshot", recommendation: "Recommendation", actor: str) -> dict:
+    def save_analysis(
+        self, snapshot: "Snapshot", recommendation: "Recommendation", actor: str, *,
+        origin: str = "operator", agent_task_id: int | None = None,
+    ) -> dict:
+        if origin not in {"operator", "agent"} or (origin == "agent") != (agent_task_id is not None):
+            raise ValueError("Invalid recommendation origin")
+        dedupe_key = (
+            f"{snapshot.fingerprint}:{recommendation.subject_action}" if origin == "agent" else None
+        )
         snapshot_data = asdict(snapshot)
         snapshot_data["fingerprint"] = snapshot.fingerprint
         recommendation_data = asdict(recommendation)
@@ -327,6 +361,15 @@ class Storage:
                 or json.dumps(snapshot.required_checks, sort_keys=True, separators=(",", ":")) != policy["checks_json"]
             ):
                 raise DecisionConflict("Analysis does not match the current project policy")
+            if dedupe_key is not None:
+                existing = db.execute(
+                    "SELECT id FROM recommendations WHERE dedupe_key = ?", (dedupe_key,)
+                ).fetchone()
+                if existing is not None:
+                    duplicate = self._analysis_row(db, existing["id"])
+                    duplicate["agent_artifacts"] = self._artifacts(db, "recommendation_id", existing["id"])
+                    duplicate["duplicate"] = True
+                    return duplicate
             db.execute(
                 "INSERT OR IGNORE INTO release_contexts (repository, commit_sha, environment) VALUES (?, ?, ?)",
                 (snapshot.repository, snapshot.commit_sha, snapshot.environment),
@@ -341,8 +384,9 @@ class Storage:
             )
             snapshot_id = snapshot_cursor.lastrowid
             recommendation_cursor = db.execute(
-                "INSERT INTO recommendations (snapshot_id, recommendation_json) VALUES (?, ?)",
-                (snapshot_id, recommendation_json),
+                "INSERT INTO recommendations (snapshot_id, recommendation_json, origin, agent_task_id, dedupe_key) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (snapshot_id, recommendation_json, origin, agent_task_id, dedupe_key),
             )
             recommendation_id = recommendation_cursor.lastrowid
             db.execute(
@@ -354,25 +398,37 @@ class Storage:
             "recommendation_id": recommendation_id,
             "snapshot": json.loads(snapshot_json),
             "recommendation": json.loads(recommendation_json),
+            "origin": origin,
+            "agent_task_id": agent_task_id,
+            "agent_artifacts": [],
+        }
+
+    @staticmethod
+    def _analysis_row(db: sqlite3.Connection, recommendation_id: int) -> dict | None:
+        row = db.execute(
+            """SELECT recommendations.id AS recommendation_id, observation_snapshots.id AS snapshot_id,
+                      recommendations.recommendation_json, observation_snapshots.snapshot_json,
+                      recommendations.origin, recommendations.agent_task_id
+               FROM recommendations JOIN observation_snapshots
+               ON observation_snapshots.id = recommendations.snapshot_id
+               WHERE recommendations.id = ?""",
+            (recommendation_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "snapshot_id": row["snapshot_id"], "recommendation_id": row["recommendation_id"],
+            "snapshot": json.loads(row["snapshot_json"]),
+            "recommendation": json.loads(row["recommendation_json"]),
+            "origin": row["origin"], "agent_task_id": row["agent_task_id"],
         }
 
     def get_analysis(self, recommendation_id: int) -> dict | None:
         with self.connect() as db:
-            row = db.execute(
-                """SELECT recommendations.id AS recommendation_id, observation_snapshots.id AS snapshot_id,
-                          recommendations.recommendation_json, observation_snapshots.snapshot_json
-                   FROM recommendations JOIN observation_snapshots
-                   ON observation_snapshots.id = recommendations.snapshot_id
-                   WHERE recommendations.id = ?""",
-                (recommendation_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            return {
-                "snapshot_id": row["snapshot_id"], "recommendation_id": row["recommendation_id"],
-                "snapshot": json.loads(row["snapshot_json"]),
-                "recommendation": json.loads(row["recommendation_json"]),
-            }
+            result = self._analysis_row(db, recommendation_id)
+            if result is not None:
+                result["agent_artifacts"] = self._artifacts(db, "recommendation_id", recommendation_id)
+            return result
 
     def get_decision(self, recommendation_id: int) -> dict | None:
         with self.connect() as db:
@@ -412,6 +468,7 @@ class Storage:
         self, recommendation_id: int, actor: str, session_hash: str, *,
         decision: str, action: str, commit_sha: str, environment: str, fingerprint: str,
     ) -> dict:
+        reject_agent_actor(actor)
         with self.connect() as db, db:
             db.execute("BEGIN IMMEDIATE")
             active = db.execute(
@@ -480,6 +537,7 @@ class Storage:
         self, approval_id: int, actor: str, session_hash: str, snapshot: "Snapshot", *,
         require_baseline: bool = False,
     ) -> int:
+        reject_agent_actor(actor)
         from gatekeeper.analysis import recommend
 
         denial = None
@@ -802,6 +860,19 @@ class Storage:
                         "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
                         ("system", str(execution["recommendation_id"]), "capability_demoted", evidence, "L3"),
                     )
+                    # LORM: вызванный откат — причина немедленного понижения и для деплоя,
+                    # результат которого пришлось отменить. Старые одобрения деплоя
+                    # становятся непригодными из-за смены версии.
+                    db.execute(
+                        """UPDATE capabilities SET current_level = MIN(current_level, 3), version = version + 1,
+                                  downgraded_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                           WHERE action = 'deploy'"""
+                    )
+                    deploy_evidence = json.dumps({**json.loads(evidence), "capability": "deploy", "reason": "undo_invoked"})
+                    db.execute(
+                        "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                        ("system", str(execution["recommendation_id"]), "capability_demoted", deploy_evidence, "L3"),
+                    )
         if denial is not None:
             raise AuthorizationDenied(denial)
 
@@ -965,6 +1036,7 @@ class Storage:
             )
 
     def resolve_execution(self, execution_id: int, actor: str, session_hash: str, reason: str) -> dict:
+        reject_agent_actor(actor)
         if not reason.strip() or len(reason) > 500:
             raise ValueError("A review reason is required")
         with self.connect() as db, db:
@@ -1014,6 +1086,7 @@ class Storage:
         self, *, action: str, actor: str, session_hash: str, reviewed_ids: list[int],
         min_count: int, min_period_seconds: int, reason: str, confirmations: dict[str, bool],
     ) -> dict:
+        reject_agent_actor(actor)
         expected_confirmations = {"diagnoses", "risks", "approval", "bounds", "rollback"}
         if (
             action not in {"deploy", "rollback"} or min_count < 2 or min_period_seconds <= 0
@@ -1053,7 +1126,7 @@ class Storage:
                 raise DecisionConflict("An unresolved execution requires review")
             policy = db.execute("SELECT checks_json FROM project_policy WHERE id = 1").fetchone()
             rows = db.execute(
-                """SELECT recommendations.id, recommendations.recommendation_json,
+                """SELECT recommendations.id, recommendations.recommendation_json, recommendations.origin,
                           observation_snapshots.snapshot_json, audit_events.timestamp
                    FROM recommendations JOIN observation_snapshots
                      ON observation_snapshots.id = recommendations.snapshot_id
@@ -1074,6 +1147,8 @@ class Storage:
                     raise DecisionConflict("Recommendation history has an invalid timestamp")
                 if (
                     (cutoff is None or timestamp > cutoff) and timestamp <= now
+                    # Рекомендации агента засчитываются только при явном выборе человеком.
+                    and (row["origin"] != "agent" or row["id"] in reviewed_ids)
                     and recommendation.get("subject_action", "deploy") == action
                     and json.dumps(snapshot["required_checks"], sort_keys=True, separators=(",", ":"))
                     == policy["checks_json"]

@@ -1,7 +1,6 @@
 import ipaddress
 import sqlite3
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -12,13 +11,17 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from gatekeeper.agent.llm import AgentModel, OllamaAgentModel
+from gatekeeper.agent.runner import AgentRunner
+from gatekeeper.agent.watcher import AgentWatcher
 from gatekeeper.auth import SESSION_SECONDS, current_operator, login, require_csrf, token_hash
-from gatekeeper.analysis import LocalExplainer, explain_locally, recommend
+from gatekeeper.analysis import LocalExplainer
 from gatekeeper.authorization import AuthorizationDenied
 from gatekeeper.config import Settings
 from gatekeeper.execution import execute_local, execute_workflow
+from gatekeeper.service import run_analysis
 from gatekeeper.github_client import (
-    GitHubClient, GitHubObserver, GitHubUnavailable, GitHubWorkflowObserver, Observation, Snapshot,
+    GitHubAgentReader, GitHubClient, GitHubObserver, GitHubUnavailable, GitHubWorkflowObserver,
 )
 from gatekeeper.storage import DecisionConflict, Storage
 
@@ -91,7 +94,38 @@ class PromotionRequest(BaseModel):
     confirmations: PromotionConfirmations
 
 
-def create_app(settings: Settings | None = None, *, github: GitHubObserver | None = None) -> FastAPI:
+class AgentControlRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    acknowledged: Literal[True]
+
+
+class AgentTaskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    goal: Literal["promotion_dossier", "diagnose"]
+    capability: Literal["deploy", "rollback"] | None = None
+    recommendation_id: int | None = Field(default=None, gt=0)
+
+
+class FeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    feedback: Literal["confirmed", "wrong"]
+    acknowledged: Literal[True]
+
+
+class AgentPromotionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1, max_length=500)
+    acknowledged: Literal[True]
+
+
+def create_app(
+    settings: Settings | None = None, *, github: GitHubObserver | None = None,
+    agent_model: AgentModel | None = None, start_agent_thread: bool = True,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.settings = settings if settings is not None else Settings.from_env()
@@ -112,9 +146,30 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
             if app.state.settings.llm_model else None
         )
         app.state.llm = owned_llm
+        app.state.agent_runner = None
+        app.state.agent_watcher = None
+        owned_agent_model = None
+        app_settings = app.state.settings
+        if app_settings.agent_enabled and isinstance(app.state.github, GitHubAgentReader):
+            model = agent_model
+            if model is None:
+                owned_agent_model = OllamaAgentModel(
+                    app_settings.llm_model, port=app_settings.llm_port, timeout=app_settings.llm_timeout,
+                )
+                model = owned_agent_model
+            app.state.agent_runner = AgentRunner(
+                app.state.storage, app.state.github, app_settings, model, explainer=owned_llm,
+            )
+            app.state.agent_watcher = AgentWatcher(app.state.agent_runner)
+            if start_agent_thread:
+                app.state.agent_watcher.start()
         try:
             yield
         finally:
+            if app.state.agent_watcher is not None:
+                app.state.agent_watcher.stop()
+            if owned_agent_model is not None:
+                owned_agent_model.close()
             if owned_github is not None:
                 owned_github.close()
             if owned_llm is not None:
@@ -201,24 +256,11 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
         if payload.environment != settings.environment:
             raise HTTPException(status_code=400, detail="Environment is not configured")
         try:
-            snapshot = request.app.state.github.observe(payload.commit_sha, settings.required_checks)
-        except GitHubUnavailable:
-            snapshot = Snapshot(
-                settings.repository, payload.commit_sha, settings.environment, settings.required_checks,
-                tuple(
-                    Observation(
-                        check["name"], check["kind"], check["source_id"], "unknown", None,
-                        reason="GitHub data is unavailable or invalid",
-                    )
-                    for check in settings.required_checks
-                ),
-                datetime.now(timezone.utc).isoformat(),
+            return run_analysis(
+                request.app.state.storage, request.app.state.github, settings, request.app.state.llm,
+                commit_sha=payload.commit_sha, action=payload.action,
+                explain=payload.explanation_mode == "local_llm", actor=operator["name"],
             )
-        recommendation = recommend(snapshot, payload.action)
-        if payload.explanation_mode == "local_llm":
-            recommendation = explain_locally(recommendation, request.app.state.llm)
-        try:
-            return request.app.state.storage.save_analysis(snapshot, recommendation, operator["name"])
         except DecisionConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -312,6 +354,7 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
         execution = request.app.state.storage.get_execution(execution_id)
         if execution is None:
             raise HTTPException(status_code=404, detail="Execution not found")
+        execution["agent_artifacts"] = request.app.state.storage.list_agent_artifacts(execution_id=execution_id)
         return execution
 
     @app.post("/executions/{execution_id}/resolve")
@@ -337,6 +380,15 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
         settings = request.app.state.settings
         return {
             "capabilities": request.app.state.storage.list_capabilities(),
+            "agent_capabilities": request.app.state.storage.list_agent_capabilities(),
+            "unresolved_executions": [
+                {**item, "agent_artifacts": request.app.state.storage.list_agent_artifacts(execution_id=item["id"])}
+                for item in request.app.state.storage.executions_needing_review()
+            ],
+            "promotion_dossiers": {
+                action: request.app.state.storage.list_agent_artifacts(capability=action)
+                for action in ("deploy", "rollback")
+            },
             "promotion_min_count": settings.promotion_min_count,
             "promotion_min_period_seconds": settings.promotion_min_period_seconds,
         }
@@ -363,6 +415,118 @@ def create_app(settings: Settings | None = None, *, github: GitHubObserver | Non
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    def session_hash(request: Request) -> str:
+        return token_hash(request.cookies["gatekeeper_session"])
+
+    @app.get("/agent")
+    def agent_state(request: Request):
+        current_operator(request)
+        app_settings = request.app.state.settings
+        storage = request.app.state.storage
+        running = [task for task in storage.list_agent_tasks(0, 20)["tasks"] if task["state"] == "running"]
+        return {
+            "enabled": request.app.state.agent_runner is not None,
+            "configured": app_settings.agent_enabled,
+            "paused": storage.agent_paused(),
+            "model": app_settings.llm_model,
+            "poll_seconds": app_settings.agent_poll_seconds,
+            "capabilities": storage.list_agent_capabilities(),
+            "running_task": running[0] if running else None,
+        }
+
+    @app.post("/agent/pause")
+    def agent_pause(payload: AgentControlRequest, request: Request):
+        operator = current_operator(request)
+        require_csrf(request, operator)
+        if request.app.state.agent_runner is None:
+            raise HTTPException(status_code=409, detail="Agent is not enabled")
+        try:
+            return request.app.state.storage.set_agent_paused(True, operator["name"], session_hash(request))
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    @app.post("/agent/resume")
+    def agent_resume(payload: AgentControlRequest, request: Request):
+        operator = current_operator(request)
+        require_csrf(request, operator)
+        if request.app.state.agent_runner is None:
+            raise HTTPException(status_code=409, detail="Agent is not enabled")
+        try:
+            return request.app.state.storage.set_agent_paused(False, operator["name"], session_hash(request))
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    @app.get("/agent/tasks")
+    def agent_tasks(
+        request: Request, after_id: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=100),
+    ):
+        current_operator(request)
+        return request.app.state.storage.list_agent_tasks(after_id, limit)
+
+    @app.get("/agent/tasks/{task_id}")
+    def agent_task(task_id: int, request: Request):
+        current_operator(request)
+        task = request.app.state.storage.get_agent_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Agent task not found")
+        return task
+
+    @app.post("/agent/tasks", status_code=202)
+    def create_agent_task(payload: AgentTaskRequest, request: Request):
+        operator = current_operator(request)
+        require_csrf(request, operator)
+        runner = request.app.state.agent_runner
+        if runner is None:
+            raise HTTPException(status_code=409, detail="Agent is not enabled")
+        storage = request.app.state.storage
+        if payload.goal == "promotion_dossier":
+            if payload.capability is None:
+                raise HTTPException(status_code=400, detail="Capability is required")
+            subject_type, subject_ref = "capability", payload.capability
+        else:
+            if payload.recommendation_id is None or storage.get_analysis(payload.recommendation_id) is None:
+                raise HTTPException(status_code=404, detail="Recommendation not found")
+            subject_type, subject_ref = "recommendation", str(payload.recommendation_id)
+        task_id = storage.create_agent_task(
+            trigger="operator_request", subject_type=subject_type, subject_ref=subject_ref, goal=payload.goal,
+            model=runner.model.name, max_steps=request.app.state.settings.agent_max_steps, actor=operator["name"],
+        )
+        if task_id is None:
+            raise HTTPException(status_code=409, detail="Agent is paused or the same task is already queued")
+        return {"id": task_id, "state": "queued"}
+
+    @app.post("/agent/artifacts/{artifact_id}/feedback")
+    def artifact_feedback(artifact_id: int, payload: FeedbackRequest, request: Request):
+        operator = current_operator(request)
+        require_csrf(request, operator)
+        try:
+            return request.app.state.storage.record_artifact_feedback(
+                artifact_id, payload.feedback, operator["name"], session_hash(request),
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DecisionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    @app.post("/agent/capabilities/{name}/promotion")
+    def promote_agent(name: Literal["observe", "diagnose", "propose"], payload: AgentPromotionRequest, request: Request):
+        operator = current_operator(request)
+        require_csrf(request, operator)
+        try:
+            return request.app.state.storage.promote_agent_capability(
+                name, operator["name"], session_hash(request), payload.reason,
+            )
+        except DecisionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    @app.get("/agent/view")
+    def agent_view():
+        return FileResponse(static_path / "index.html")
 
     @app.get("/audit")
     def audit(request: Request, after_id: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=200)):

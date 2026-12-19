@@ -212,7 +212,7 @@ def test_unavailable_ci_after_action_is_unverifiable_and_demotes(setup):
         assert db.execute("SELECT deployed_sha, health_status FROM sandbox").fetchone() == (TARGET, "unverified")
 
 
-def test_rollback_requires_separate_approval_and_demotes_rollback(setup):
+def test_rollback_requires_separate_approval_and_demotes_rollback_and_deploy(setup):
     client, settings, github, headers = setup
     promote(client, settings, headers, "deploy")
     promote(client, settings, headers, "rollback")
@@ -226,7 +226,13 @@ def test_rollback_requires_separate_approval_and_demotes_rollback(setup):
     with sqlite3.connect(settings.database) as db:
         assert db.execute("SELECT deployed_sha FROM sandbox").fetchone()[0] == BASELINE
         assert db.execute("SELECT current_level FROM capabilities WHERE action = 'rollback'").fetchone()[0] == 3
-        assert db.execute("SELECT current_level FROM capabilities WHERE action = 'deploy'").fetchone()[0] == 4
+        # LORM: вызванный откат понижает и деплой, результат которого отменён.
+        assert db.execute("SELECT current_level FROM capabilities WHERE action = 'deploy'").fetchone()[0] == 3
+        assert any(
+            '"reason": "undo_invoked"' in row[0] for row in db.execute(
+                "SELECT evidence FROM audit_events WHERE type = 'capability_demoted'"
+            )
+        )
 
 
 def test_audit_failure_prevents_local_action(setup):

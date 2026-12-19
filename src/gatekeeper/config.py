@@ -26,6 +26,13 @@ class Settings:
     promotion_min_count: int | None = None
     promotion_min_period_seconds: int | None = None
     workflow_timeout: int = 120
+    agent_enabled: bool = False
+    agent_branch: str = "main"
+    agent_poll_seconds: int = 30
+    agent_max_steps: int = 8
+    agent_task_timeout: int = 300
+    agent_max_log_bytes: int = 65536
+    agent_evidence_failure_limit: int = 3
 
     def __post_init__(self):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repository):
@@ -70,6 +77,20 @@ class Settings:
             raise ValueError("GK_PROMOTION_MIN_PERIOD_SECONDS must be positive")
         if not 1 <= self.workflow_timeout <= 600:
             raise ValueError("GK_WORKFLOW_TIMEOUT must be between 1 and 600 seconds")
+        if self.agent_enabled and self.llm_model is None:
+            raise ValueError("GK_AGENT_ENABLED requires GK_LLM_MODEL")
+        if not re.fullmatch(r"[A-Za-z0-9_.-][A-Za-z0-9_./-]*", self.agent_branch) or ".." in self.agent_branch:
+            raise ValueError("GK_AGENT_BRANCH is invalid")
+        if not 10 <= self.agent_poll_seconds <= 3600:
+            raise ValueError("GK_AGENT_POLL_SECONDS must be between 10 and 3600")
+        if not 1 <= self.agent_max_steps <= 20:
+            raise ValueError("GK_AGENT_MAX_STEPS must be between 1 and 20")
+        if not 1 <= self.agent_task_timeout <= 1800:
+            raise ValueError("GK_AGENT_TASK_TIMEOUT must be between 1 and 1800 seconds")
+        if not 1024 <= self.agent_max_log_bytes <= 1_048_576:
+            raise ValueError("GK_AGENT_MAX_LOG_BYTES must be between 1024 and 1048576")
+        if not 1 <= self.agent_evidence_failure_limit <= 20:
+            raise ValueError("GK_AGENT_EVIDENCE_FAILURE_LIMIT must be between 1 and 20")
         if not self.required_checks:
             raise ValueError("GK_REQUIRED_CHECKS must include at least one trusted check")
         identities = set()
@@ -105,6 +126,9 @@ class Settings:
         workflow_dispatch_enabled = os.environ.get("GK_WORKFLOW_DISPATCH_ENABLED", "false").lower()
         if workflow_dispatch_enabled not in {"true", "false"}:
             raise ValueError("GK_WORKFLOW_DISPATCH_ENABLED must be true or false")
+        agent_enabled = os.environ.get("GK_AGENT_ENABLED", "false").lower()
+        if agent_enabled not in {"true", "false"}:
+            raise ValueError("GK_AGENT_ENABLED must be true or false")
         return cls(
             database=Path(required("GK_DATABASE")),
             repository=required("GK_REPOSITORY"),
@@ -124,4 +148,11 @@ class Settings:
             promotion_min_count=int(os.environ["GK_PROMOTION_MIN_COUNT"]) if os.environ.get("GK_PROMOTION_MIN_COUNT") else None,
             promotion_min_period_seconds=int(os.environ["GK_PROMOTION_MIN_PERIOD_SECONDS"]) if os.environ.get("GK_PROMOTION_MIN_PERIOD_SECONDS") else None,
             workflow_timeout=int(os.environ.get("GK_WORKFLOW_TIMEOUT", "120")),
+            agent_enabled=agent_enabled == "true",
+            agent_branch=os.environ.get("GK_AGENT_BRANCH") or "main",
+            agent_poll_seconds=int(os.environ.get("GK_AGENT_POLL_SECONDS", "30")),
+            agent_max_steps=int(os.environ.get("GK_AGENT_MAX_STEPS", "8")),
+            agent_task_timeout=int(os.environ.get("GK_AGENT_TASK_TIMEOUT", "300")),
+            agent_max_log_bytes=int(os.environ.get("GK_AGENT_MAX_LOG_BYTES", "65536")),
+            agent_evidence_failure_limit=int(os.environ.get("GK_AGENT_EVIDENCE_FAILURE_LIMIT", "3")),
         )
