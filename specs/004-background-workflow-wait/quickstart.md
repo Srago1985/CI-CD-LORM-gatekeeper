@@ -28,4 +28,6 @@ $env:GK_WORKFLOW_POLL_SECONDS = '5'
 4. Повторить, остановить uvicorn во время `running` и запустить снова: в аудите
    `workflow_tracking_resumed`, операция завершается сама.
 
-Живой тест: `GK_LIVE_GITHUB_DISPATCH=true` и `tests\test_github_live.py`.
+Те же три сценария автоматизированы в opt-in тесте `tests\test_workflow_live.py`
+(нужны `GK_LIVE_GITHUB_TEST=true`, `GK_LIVE_GITHUB_DISPATCH=true` и переменные из
+README, раздел «Live-проверка»).

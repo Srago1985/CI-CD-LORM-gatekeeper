@@ -246,6 +246,22 @@ Read-only часть проверяет immutable release, содержимое 
 доступность результата CI нужного SHA. Реальный одноразовый запуск workflow
 включается отдельно: `GK_LIVE_GITHUB_DISPATCH = 'true'` — он создаёт настоящий
 workflow run в учебном репозитории и проверяет run ID, SHA и артефакт.
+
+`tests/test_workflow_live.py` проверяет фоновое ожидание workflow (фича 004) через
+настоящее приложение: временная БД, поток трекера, `GitHubClient`, запросы оператора
+по HTTP. Нужны те же переменные и оба флага `GK_LIVE_GITHUB_TEST` и
+`GK_LIVE_GITHUB_DISPATCH`; два последних коммита `GK_AGENT_BRANCH` (по умолчанию
+`main`) с успешными обязательными проверками служат исходным состоянием и целью.
+Три теста создают три workflow run: обычный запуск, выход оператора во время run с
+последующим подтверждением и перезапуск приложения во время run. Локальная
+`gatekeeper.sqlite3` не используется.
+
+```powershell
+$env:GK_LIVE_GITHUB_TEST = 'true'
+$env:GK_LIVE_GITHUB_DISPATCH = 'true'
+.\.venv\Scripts\python.exe -m pytest -v tests\test_workflow_live.py
+```
+
 Не запускайте live-тесты против репозитория с секретами или production-доступом.
 
 ## Необязательное объяснение локальной модели
