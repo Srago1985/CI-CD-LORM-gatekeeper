@@ -422,7 +422,8 @@ class Storage(AgentStoreMixin):
             # new login, e.g. to confirm a parked workflow execution (feature 004).
             row = db.execute(
                 """SELECT approvals.id, approvals.action, approvals.decision, approvals.consumed,
-                          approvals.operator_name, approvals.timestamp, executions.id AS execution_id
+                          approvals.operator_name, approvals.timestamp, approvals.capability_version,
+                          executions.id AS execution_id
                    FROM approvals LEFT JOIN executions ON executions.approval_id = approvals.id
                    WHERE approvals.recommendation_id = ?""", (recommendation_id,)
             ).fetchone()

@@ -133,6 +133,7 @@ export interface Decision {
   operator_name?: string
   decision: 'approved' | 'rejected'
   consumed: boolean
+  capability_version?: number
   execution_id?: number | null
 }
 
