@@ -1,11 +1,12 @@
 import { useState, useEffect } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
 import {
-  getAnalysis, getDecision, getExecution, recordDecision, execute, initializeSandbox, requestAgentTask,
+  getAnalysis, getCapabilities, getDecision, getExecution, recordDecision, execute, initializeSandbox, requestAgentTask,
 } from '../api'
 import { AgentArtifacts } from '../components/AgentArtifacts'
 import { ExecutionStatus } from '../components/ExecutionStatus'
-import type { Decision, Analysis, Execution } from '../types'
+import { LevelWarning } from '../components/LevelWarning'
+import type { Capability, Decision, Analysis, Execution } from '../types'
 import { useSession } from '../hooks/useSession'
 import { useUiContext } from '../hooks/useUiContext'
 
@@ -33,7 +34,24 @@ export function RecommendationView() {
   const [execLoading, setExecLoading] = useState(false)
   const [execution, setExecution] = useState<Execution | null>(null)
 
+  const [capabilities, setCapabilities] = useState<Capability[]>([])
+
   const approvalId = decision?.id ?? null
+
+  // Уровень мог измениться на другой вкладке или после операции: перечитываем при
+  // возврате на вкладку. Это только подсказка, решает всегда сервер.
+  useEffect(() => {
+    if (!session) return
+    let mounted = true
+    const refresh = () => {
+      getCapabilities()
+        .then((result) => { if (mounted) setCapabilities(result.capabilities) })
+        .catch(() => { /* без подсказки страница остаётся рабочей */ })
+    }
+    refresh()
+    window.addEventListener('focus', refresh)
+    return () => { mounted = false; window.removeEventListener('focus', refresh) }
+  }, [session, execution?.state])
 
   useEffect(() => {
     let mounted = true
@@ -147,6 +165,7 @@ export function RecommendationView() {
   const decided = decision != null
   const canExecute = decided && decision.decision === 'approved' && !decision.consumed && !!session
   const isDelay = rec.action === 'delay'
+  const capability = capabilities.find((item) => item.action === (rec.subject_action ?? 'deploy'))
   const workflowModeAvailable = (uiContext?.workflow_dispatch_enabled ?? false) && rec.subject_action !== 'rollback'
 
   return (
@@ -231,6 +250,7 @@ export function RecommendationView() {
 
       <section className="card">
         <h2>Решение</h2>
+        {session && !isDelay && <LevelWarning capability={capability} decision={decision} />}
         {decided && (
           <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'baseline', marginBottom: '0.5rem' }}>
             <span className={`badge ${decision.decision === 'approved' ? 'badge-success' : 'badge-blocked'}`}>

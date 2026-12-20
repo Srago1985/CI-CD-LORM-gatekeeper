@@ -230,6 +230,26 @@ def test_panel_does_not_touch_gatekeeper_state(demo):
     assert len(state["log"]) == 3
 
 
+def test_approval_given_before_promotion_stays_unusable(demo):
+    """The page warns by comparing the approval's capability version with the current one."""
+    client, headers, world, clock, database = demo
+    early = analyze(client, headers, RELEASE_2)
+    path = f"/recommendations/{early['recommendation_id']}/decision"
+    assert client.post(path, headers=headers, json=decision_body(early)).status_code == 200
+    promote_deploy(client, headers, database)
+    decision = client.get(path).json()
+    deploy = next(
+        item for item in client.get("/capabilities").json()["capabilities"] if item["action"] == "deploy"
+    )
+    assert deploy["current_level"] == 4
+    assert decision["capability_version"] < deploy["version"]
+    response = client.post("/executions", headers=headers, json={
+        "approval_id": decision["id"], "mode": "github_workflow", "workflow_ref_risk_acknowledged": True,
+    })
+    assert response.status_code == 409
+    assert world.runs == {}
+
+
 # ----- US3: blindness -----
 
 def test_unavailable_github_gives_unknown_and_delay(demo):
