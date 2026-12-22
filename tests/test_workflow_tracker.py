@@ -28,6 +28,7 @@ class QueueGitHub(WorkflowGitHub):
         super().__init__()
         self.complete = False
         self.fail_reads = 0
+        self.job_running = False  # after the gate approval the job is still in progress
         self.on_artifact = None
 
     def workflow_run(self, run_id):
@@ -36,7 +37,10 @@ class QueueGitHub(WorkflowGitHub):
             raise GitHubUnavailable("GitHub temporarily unavailable")
         # WorkflowGitHub completes the run from the second poll on.
         self.polls = 1 if self.complete else 0
-        return super().workflow_run(run_id)
+        run = super().workflow_run(run_id)
+        if self.job_running and run["status"] == "completed":
+            run = {**run, "status": "in_progress", "conclusion": None}
+        return run
 
     def verify_workflow_artifact(self, run_id, operation_id, commit_sha):
         super().verify_workflow_artifact(run_id, operation_id, commit_sha)
@@ -114,6 +118,7 @@ def events(settings, event_type):
 
 NEW_COLUMNS = (
     "dispatched_at", "deadline_at", "launched_by", "launch_session_hash", "resume_state", "gate_approved_at",
+    "confirmed_by", "confirm_session_hash",
 )
 
 
@@ -296,6 +301,26 @@ def test_operator_confirms_and_checks_are_repeated(tracked):
     assert [row[0] for row in events(settings, "execution_confirmed")] == ["operator"]
     assert deploy_level(settings) == 4
     assert client.post(f"/executions/{execution_id}/confirm", headers=headers).status_code == 409
+
+
+def test_confirming_operator_carries_the_run_after_the_gate(tracked):
+    # Feature 006: confirmation now comes while the run waits at the gate. The job
+    # still runs after the approval, so later tracker steps must use the confirming
+    # session, not the launching one that is gone (found by the live check T013).
+    client, settings, github, headers, clock = tracked
+    execution_id = park(client, settings, github, headers)
+    headers = login(client)
+    github.job_running = True
+    response = client.post(f"/executions/{execution_id}/confirm", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["state"] == "running"
+    assert db_value(settings, "SELECT gate_approved_at IS NOT NULL FROM executions")[0] == 1
+    github.job_running = False
+    client.app.state.workflow_tracker.tick()
+    assert client.get(f"/executions/{execution_id}").json()["state"] == "verified_success"
+    assert len(events(settings, "execution_awaiting_confirmation")) == 1
+    assert db_value(settings, "SELECT launched_by, confirmed_by FROM executions") == ("operator", "operator")
+    assert deploy_level(settings) == 4
 
 
 def test_confirmation_after_ci_change_is_blocked_at_the_gate(tracked):

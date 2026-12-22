@@ -75,6 +75,63 @@ def test_review_failure_is_retried_with_fresh_checks(workflow_setup):
     assert row(settings)["events"].count("workflow_gate_approved") == 1
 
 
+def test_run_still_waiting_after_approval_is_not_rejected(workflow_setup):
+    # GitHub keeps the run in `waiting` for a moment after the approval, and the
+    # deployment can no longer be approved by the same user. That is our own
+    # approval being processed, not a token without rights (found by live check T013).
+    client, settings, github, headers = workflow_setup
+    execution_id = start(client, headers)
+    run, pending = github.workflow_run, github.pending_deployments
+    lag = {"polls": 2}
+
+    def lagging_run(run_id):
+        result = run(run_id)
+        if github.approved and lag["polls"]:
+            lag["polls"] -= 1
+            return {**result, "status": "waiting", "conclusion": None}
+        return result
+
+    def lagging_pending(run_id):
+        if github.approved and lag["polls"]:
+            return [{"environment": {"id": 7, "name": "training"}, "current_user_can_approve": False}]
+        return pending(run_id)
+
+    github.workflow_run, github.pending_deployments = lagging_run, lagging_pending
+    assert tick(client, execution_id)["state"] == "running"  # approved, GitHub still shows waiting
+    assert tick(client, execution_id)["state"] == "running"
+    assert tick(client, execution_id)["state"] == "verified_success"
+    assert github.reviews == [(123, 7, True, f"gatekeeper operation {execution_id}")]
+    assert github.cancelled == []
+    assert "workflow_gate_rejected" not in row(settings)["events"]
+
+
+def test_approved_gate_is_not_approved_twice(workflow_setup):
+    # GitHub already has our approval but still offers the deployment for approval:
+    # a second approval would break the "exactly one approval" check.
+    client, settings, github, headers = workflow_setup
+    execution_id = start(client, headers)
+    run, pending = github.workflow_run, github.pending_deployments
+    lag = {"polls": 2}
+
+    def lagging_run(run_id):
+        result = run(run_id)
+        if github.approved and lag["polls"]:
+            lag["polls"] -= 1
+            return {**result, "status": "waiting", "conclusion": None}
+        return result
+
+    def still_pending(run_id):
+        if github.approved and lag["polls"]:
+            return [{"environment": {"id": 7, "name": "training"}, "current_user_can_approve": True}]
+        return pending(run_id)
+
+    github.workflow_run, github.pending_deployments = lagging_run, still_pending
+    assert tick(client, execution_id)["state"] == "running"
+    assert tick(client, execution_id)["state"] == "running"
+    assert tick(client, execution_id)["state"] == "verified_success"
+    assert len(github.reviews) == 1
+
+
 @pytest.mark.parametrize("outcome", ["wrong_sha", "wrong_ref", "wrong_title"])
 def test_mismatching_run_is_rejected_without_demotion(workflow_setup, outcome):
     client, settings, github, headers = workflow_setup

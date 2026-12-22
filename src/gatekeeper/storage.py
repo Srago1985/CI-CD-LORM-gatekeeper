@@ -149,6 +149,7 @@ class Storage(AgentStoreMixin):
                     actual_sha TEXT, outcome TEXT, sandbox_revision INTEGER, execution_mode TEXT,
                     dispatched_at INTEGER, deadline_at INTEGER, launched_by TEXT,
                     launch_session_hash TEXT, resume_state TEXT, gate_approved_at INTEGER,
+                    confirmed_by TEXT, confirm_session_hash TEXT,
                     timestamp TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
                 );
                 """ + AGENT_SCHEMA
@@ -163,7 +164,8 @@ class Storage(AgentStoreMixin):
                 for column, column_type in (
                     ("dispatched_at", "INTEGER"), ("deadline_at", "INTEGER"), ("launched_by", "TEXT"),
                     ("launch_session_hash", "TEXT"), ("resume_state", "TEXT"),
-                    ("gate_approved_at", "INTEGER"),
+                    ("gate_approved_at", "INTEGER"), ("confirmed_by", "TEXT"),
+                    ("confirm_session_hash", "TEXT"),
                 ):
                     if column not in columns:
                         db.execute(f"ALTER TABLE executions ADD COLUMN {column} {column_type}")
@@ -1169,12 +1171,19 @@ class Storage(AgentStoreMixin):
             ).fetchone() is not None
 
     def get_tracked_execution(self, execution_id: int) -> dict | None:
-        """Execution fields the workflow tracker needs, including the launching session."""
+        """Execution fields the workflow tracker needs.
+
+        tracking_actor/tracking_session_hash name the session that carries the
+        operation: the confirming operator once one confirmed it, else the launcher.
+        """
         with self.connect() as db:
             row = db.execute(
                 """SELECT executions.id, executions.state, executions.github_run_id,
                           executions.sandbox_revision, executions.deadline_at, executions.launched_by,
                           executions.launch_session_hash, executions.gate_approved_at,
+                          COALESCE(executions.confirmed_by, executions.launched_by) AS tracking_actor,
+                          CASE WHEN executions.confirmed_by IS NULL THEN executions.launch_session_hash
+                               ELSE executions.confirm_session_hash END AS tracking_session_hash,
                           approvals.commit_sha, approvals.environment
                    FROM executions JOIN approvals ON approvals.id = executions.approval_id
                    WHERE executions.id = ?""",
@@ -1246,8 +1255,11 @@ class Storage(AgentStoreMixin):
             if row["state"] != "awaiting_confirmation" or row["resume_state"] not in TRACKED_WORKFLOW_STATES:
                 raise DecisionConflict("Execution is not awaiting confirmation")
             db.execute(
-                "UPDATE executions SET state = ?, resume_state = NULL WHERE id = ?",
-                (row["resume_state"], execution_id),
+                # The confirming session now carries the operation: with the environment
+                # gate (feature 006) the job still runs after this step.
+                """UPDATE executions SET state = ?, resume_state = NULL,
+                          confirmed_by = ?, confirm_session_hash = ? WHERE id = ?""",
+                (row["resume_state"], actor, session_hash, execution_id),
             )
             db.execute(
                 "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
