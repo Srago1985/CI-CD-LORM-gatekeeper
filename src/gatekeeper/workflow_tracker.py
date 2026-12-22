@@ -46,7 +46,7 @@ class WorkflowTracker:
             try:
                 advance_workflow(
                     self.storage, self.github, self.settings, execution_id,
-                    execution["launched_by"], execution["launch_session_hash"], clock=self.clock,
+                    execution["tracking_actor"], execution["tracking_session_hash"], clock=self.clock,
                 )
             except sqlite3.Error:
                 # Хранилище недоступно: состояние не изменилось, повторим в следующем цикле.

@@ -327,7 +327,21 @@ def _review_gate(
     ):
         _reject_gate(storage, github, execution, "Workflow run waits for an unexpected deployment")
         return False
-    if pending[0].get("current_user_can_approve") is not True:
+    if execution["gate_approved_at"] is not None:
+        # Gate already approved here. GitHub may keep the run waiting for a moment
+        # after our approval: never reject it now, and do not approve it twice.
+        try:
+            approvals = github.workflow_run_approvals(run_id)
+        except GitHubUnavailable:
+            return False
+        if any(
+            item.get("state") == "approved" and item.get("comment") == gate_comment(execution_id)
+            for item in approvals if isinstance(item, dict)
+        ):
+            return False  # одобрение уже в GitHub: ждать старта job
+        if pending[0].get("current_user_can_approve") is not True:
+            return False  # ждать; срок ограничивает ожидание
+    elif pending[0].get("current_user_can_approve") is not True:
         _reject_gate(storage, github, execution, "Gatekeeper token cannot approve the training environment")
         return False
     try:

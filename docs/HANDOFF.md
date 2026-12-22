@@ -94,7 +94,7 @@ LORM, явное одобрение, доказательства, аудит, �
 
 ## Что проверено
 
-- `pytest`: 320 passed, 9 skipped (пропущены opt-in live-тесты; было 157 до PR 1);
+- `pytest`: 323 passed, 9 skipped (пропущены opt-in live-тесты; было 157 до PR 1);
   `npm run lint` и сборка фронтенда проходят; CI «Tests» зелёный.
 - **Живой GitHub (T040):** методы чтения агента на этом репозитории — список
   коммитов, снимок CI, хвост лога job, список runs. Ранее вживую проверены
@@ -160,8 +160,12 @@ GitHub с комментарием `gatekeeper operation N`. Решения по
 `blocked` без понижения (`workflow_gate_rejected`); один аккаунт для dispatch и одобрения —
 принятое упрощение; старый режим без окружения убран (run без одобрения gatekeeper —
 инцидент). Демо: run на паузе, пульт «Следующий run» с подменой SHA workflow или тега.
-**Требуется:** релиз `training-v2` (immutable) на коммите с новым workflow и обновление
-`GK_WORKFLOW_REF`/`GK_WORKFLOW_SHA`; токену — Deployments: read and write.
+Релиз `training-v2` (immutable) создан 22.12.2026 на `069b24f`: нужны
+`GK_WORKFLOW_REF=refs/tags/training-v2`, `GK_WORKFLOW_SHA=069b24faefdb95c3683670629fcb9452d5d8807d`;
+токену — Deployments: read and write. Живой прогон (T013) нашёл два бага, исправлены:
+подтверждение у gate теперь передаёт операцию сессии подтвердившего оператора
+(`executions.confirmed_by`/`confirm_session_hash`), а уже одобренный gate не отклоняется,
+пока GitHub ещё показывает run в `waiting`, и не одобряется дважды. После исправления — 3 passed.
 
 Локально у пользователя:
 - Незакоммиченных правок и worktree `gatekeeper-pr4` больше нет (проверено 19.12.2026).
