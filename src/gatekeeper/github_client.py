@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-TRAINING_WORKFLOW_SHA256 = "db2099dd41af86aea0bab6fb4e2c6b20235f845a7db68443e487ffd10c579045"
+TRAINING_WORKFLOW_SHA256 = "6670f4e2cecd42cd11e69e1a18b24ff54ea48a82af2927ec4ee75f5df32af4f9"
 
 
 class GitHubUnavailable(RuntimeError):
@@ -70,6 +70,11 @@ class GitHubWorkflowObserver(GitHubObserver, Protocol):
     def dispatch(self, workflow: str, ref: str, commit_sha: str, operation_id: int) -> int: ...
     def workflow_run(self, run_id: int) -> dict: ...
     def verify_workflow_artifact(self, run_id: int, operation_id: int, commit_sha: str) -> None: ...
+    # Feature 006: the run pauses at the training environment until the gatekeeper reviews it.
+    def pending_deployments(self, run_id: int) -> list[dict]: ...
+    def review_pending_deployment(self, run_id: int, environment_id: int, approve: bool, comment: str) -> None: ...
+    def workflow_run_approvals(self, run_id: int) -> list[dict]: ...
+    def cancel_workflow_run(self, run_id: int) -> None: ...
 
 
 @runtime_checkable
@@ -217,6 +222,57 @@ class GitHubClient:
         ):
             raise GitHubUnavailable("GitHub workflow run identity is invalid")
         return body
+
+    def _run_list(self, run_id: int, path: str) -> list[dict]:
+        if type(run_id) is not int or run_id <= 0:
+            raise ValueError("Invalid workflow run ID")
+        try:
+            response = self._http.get(
+                f"https://api.github.com/repos/{self.repository}/actions/runs/{run_id}/{path}",
+                headers=self._headers(), follow_redirects=False,
+            )
+            response.raise_for_status()
+            body = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise GitHubUnavailable("GitHub workflow gate data is unavailable") from exc
+        if not isinstance(body, list) or not all(isinstance(item, dict) for item in body):
+            raise GitHubUnavailable("GitHub returned invalid workflow gate data")
+        return body
+
+    def pending_deployments(self, run_id: int) -> list[dict]:
+        return self._run_list(run_id, "pending_deployments")
+
+    def workflow_run_approvals(self, run_id: int) -> list[dict]:
+        return self._run_list(run_id, "approvals")
+
+    def review_pending_deployment(self, run_id: int, environment_id: int, approve: bool, comment: str) -> None:
+        if (
+            type(run_id) is not int or run_id <= 0 or type(environment_id) is not int or environment_id <= 0
+            or type(approve) is not bool or not 0 < len(comment) <= 200
+        ):
+            raise ValueError("Invalid deployment review")
+        try:
+            response = self._http.post(
+                f"https://api.github.com/repos/{self.repository}/actions/runs/{run_id}/pending_deployments",
+                headers=self._headers(), follow_redirects=False,
+                json={"environment_ids": [environment_id], "state": "approved" if approve else "rejected",
+                      "comment": comment},
+            )
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise GitHubUnavailable("GitHub did not accept the deployment review") from exc
+
+    def cancel_workflow_run(self, run_id: int) -> None:
+        if type(run_id) is not int or run_id <= 0:
+            raise ValueError("Invalid workflow run ID")
+        try:
+            response = self._http.post(
+                f"https://api.github.com/repos/{self.repository}/actions/runs/{run_id}/cancel",
+                headers=self._headers(), follow_redirects=False,
+            )
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise GitHubUnavailable("GitHub did not accept the run cancellation") from exc
 
     def verify_workflow_artifact(self, run_id: int, operation_id: int, commit_sha: str) -> None:
         if (

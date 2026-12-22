@@ -8,6 +8,7 @@ import type {
   Decision,
   DemoOutcome,
   DemoState,
+  DemoTamper,
   UnresolvedExecution,
   Execution,
   PromotionResult,
@@ -324,8 +325,12 @@ export function setDemoGithub(available: boolean): Promise<DemoState> {
   return postDemo('/demo/github', { available })
 }
 
-export function setDemoWorkflow(autoCompleteSeconds: number, defaultOutcome: DemoOutcome): Promise<DemoState> {
-  return postDemo('/demo/workflow', { auto_complete_seconds: autoCompleteSeconds, default_outcome: defaultOutcome })
+export function setDemoWorkflow(
+  autoCompleteSeconds: number, defaultOutcome: DemoOutcome, nextTamper: DemoTamper = 'none',
+): Promise<DemoState> {
+  return postDemo('/demo/workflow', {
+    auto_complete_seconds: autoCompleteSeconds, default_outcome: defaultOutcome, next_tamper: nextTamper,
+  })
 }
 
 export function completeDemoRun(runId: number, outcome: DemoOutcome): Promise<DemoState> {

@@ -22,6 +22,16 @@ const STATE_LABELS: Record<string, string> = {
   reviewed: 'разобрана оператором',
 }
 
+// Feature 006: the run waits at the training environment until the gatekeeper approves it.
+function stateLabel(execution: Execution): string {
+  if (execution.state === 'running' && execution.github_run_id !== null) {
+    return execution.gate_approved_at
+      ? 'gatekeeper одобрил run, ожидает результат workflow'
+      : 'run на паузе у окружения training, gatekeeper сверяет его с операцией'
+  }
+  return STATE_LABELS[execution.state] ?? execution.state
+}
+
 function remaining(deadline: number, now: number): string {
   const seconds = Math.max(0, deadline - now)
   const minutes = Math.floor(seconds / 60)
@@ -69,7 +79,7 @@ export function ExecutionStatus({ execution, onChange }: {
   return (
     <div className={`message ${success ? 'success' : tracked ? 'info' : execution.state === 'awaiting_confirmation' ? 'warning' : 'error'}`}>
       <div>
-        Операция №{execution.id}: <b>{STATE_LABELS[execution.state] ?? execution.state}</b> ({execution.state})
+        Операция №{execution.id}: <b>{stateLabel(execution)}</b> ({execution.state})
         {execution.outcome ? `; ${execution.outcome}` : ''}
       </div>
       {execution.github_run_id !== null && <div>GitHub run: {execution.github_run_id}</div>}

@@ -372,7 +372,8 @@ export function RecommendationView() {
                     checked={workflowRiskAck}
                     onChange={(e) => setWorkflowRiskAck(e.target.checked)}
                   />
-                  Принимаю риск: GitHub может запустить workflow не с ожидаемого ref до проверки SHA.
+                  Понимаю: run выполняется в учебном репозитории GitHub; gatekeeper одобрит его у окружения
+                  training только после сверки с этой операцией, иначе отклонит.
                 </label>
               </div>
             )}

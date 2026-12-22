@@ -61,6 +61,7 @@ export function AuditView() {
       case 'dispatching': return <span className="badge badge-other">отправлено</span>
       case 'sandbox_applied': return <span className="badge badge-other">применено</span>
       case 'awaiting_confirmation': return <span className="badge badge-incident">ждёт подтверждения</span>
+      case 'approved': return <span className="badge badge-success">одобрено</span>
       default: return <span className="badge badge-other">{result}</span>
     }
   }

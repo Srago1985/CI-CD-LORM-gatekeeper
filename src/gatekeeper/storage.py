@@ -148,7 +148,7 @@ class Storage(AgentStoreMixin):
                     state TEXT NOT NULL, snapshot_fingerprint TEXT NOT NULL, github_run_id INTEGER UNIQUE,
                     actual_sha TEXT, outcome TEXT, sandbox_revision INTEGER, execution_mode TEXT,
                     dispatched_at INTEGER, deadline_at INTEGER, launched_by TEXT,
-                    launch_session_hash TEXT, resume_state TEXT,
+                    launch_session_hash TEXT, resume_state TEXT, gate_approved_at INTEGER,
                     timestamp TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
                 );
                 """ + AGENT_SCHEMA
@@ -163,6 +163,7 @@ class Storage(AgentStoreMixin):
                 for column, column_type in (
                     ("dispatched_at", "INTEGER"), ("deadline_at", "INTEGER"), ("launched_by", "TEXT"),
                     ("launch_session_hash", "TEXT"), ("resume_state", "TEXT"),
+                    ("gate_approved_at", "INTEGER"),
                 ):
                     if column not in columns:
                         db.execute(f"ALTER TABLE executions ADD COLUMN {column} {column_type}")
@@ -607,7 +608,7 @@ class Storage(AgentStoreMixin):
                           executions.github_run_id, executions.actual_sha, executions.outcome,
                           executions.sandbox_revision, executions.execution_mode,
                           executions.dispatched_at, executions.deadline_at, executions.launched_by,
-                          executions.resume_state,
+                          executions.resume_state, executions.gate_approved_at,
                           executions.timestamp, approvals.recommendation_id, approvals.action,
                           approvals.commit_sha, approvals.environment, approvals.operator_name
                    FROM executions JOIN approvals ON approvals.id = executions.approval_id
@@ -982,6 +983,71 @@ class Storage(AgentStoreMixin):
         if denial is not None:
             raise AuthorizationDenied(denial)
 
+    def approve_workflow_gate(
+        self, execution_id: int, actor: str, session_hash: str, snapshot: "Snapshot",
+        *, now: int | None = None,
+    ) -> None:
+        """Record the gatekeeper's approval of the paused workflow run (feature 006, R2).
+
+        Runs the same authorization checks as every other step, then sets
+        gate_approved_at once. Called again while the deployment still waits in
+        GitHub (the earlier approval did not reach it), it only rechecks.
+        The caller sends the approval to GitHub only after this succeeds.
+        """
+        reject_agent_actor(actor)
+        approved_at = int(time.time()) if now is None else now
+        with self.connect() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            execution, denial = self._check_execution_authorization(
+                db, execution_id, actor, session_hash, snapshot, "running"
+            )
+            if denial is None and (
+                execution is None or execution["github_run_id"] is None or execution["action"] != "deploy"
+            ):
+                denial = "Workflow run is missing"
+            if denial is not None:
+                db.execute(
+                    "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                    (actor, f"execution:{execution_id}", "workflow_gate_denied", "{}", denial),
+                )
+            elif execution is not None:
+                updated = db.execute(
+                    "UPDATE executions SET gate_approved_at = ? WHERE id = ? AND gate_approved_at IS NULL",
+                    (approved_at, execution_id),
+                ).rowcount
+                if updated:
+                    db.execute(
+                        "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                        (actor, str(execution["recommendation_id"]), "workflow_gate_approved",
+                         json.dumps({"execution_id": execution_id, "github_run_id": execution["github_run_id"]}),
+                         "approved"),
+                    )
+        if denial is not None:
+            raise AuthorizationDenied(denial)
+
+    def reject_workflow_gate(self, execution_id: int, reason: str) -> None:
+        """The paused run did not pass the gate: nothing ran, so no level changes (feature 006, R4)."""
+        if not reason.strip() or len(reason) > 500:
+            raise ValueError("Invalid gate rejection reason")
+        with self.connect() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            execution = db.execute(
+                """SELECT executions.state, executions.github_run_id, approvals.recommendation_id
+                   FROM executions JOIN approvals ON approvals.id = executions.approval_id
+                   WHERE executions.id = ?""",
+                (execution_id,),
+            ).fetchone()
+            if execution is None or execution["state"] != "running":
+                raise DecisionConflict("Execution is not waiting at the workflow gate")
+            db.execute("UPDATE executions SET state = 'blocked', outcome = ? WHERE id = ?", (reason, execution_id))
+            db.execute(
+                "INSERT INTO audit_events (actor, action_id, type, evidence, result) VALUES (?, ?, ?, ?, ?)",
+                ("system", str(execution["recommendation_id"]), "workflow_gate_rejected",
+                 json.dumps({"execution_id": execution_id, "github_run_id": execution["github_run_id"],
+                             "reason": reason}),
+                 "blocked"),
+            )
+
     def record_incident(
         self, execution_id: int, outcome: str, reason: str, *, timed_out: bool = False,
     ) -> None:
@@ -1108,7 +1174,8 @@ class Storage(AgentStoreMixin):
             row = db.execute(
                 """SELECT executions.id, executions.state, executions.github_run_id,
                           executions.sandbox_revision, executions.deadline_at, executions.launched_by,
-                          executions.launch_session_hash, approvals.commit_sha, approvals.environment
+                          executions.launch_session_hash, executions.gate_approved_at,
+                          approvals.commit_sha, approvals.environment
                    FROM executions JOIN approvals ON approvals.id = executions.approval_id
                    WHERE executions.id = ?""",
                 (execution_id,),

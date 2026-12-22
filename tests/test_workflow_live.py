@@ -180,8 +180,23 @@ def audit_count(settings: Settings, event_type: str) -> int:
 
 
 def assert_clean(settings: Settings):
-    for event_type in ("execution_incident", "capability_demoted", "workflow_timed_out"):
+    for event_type in (
+        "execution_incident", "capability_demoted", "workflow_timed_out", "workflow_gate_rejected",
+    ):
         assert audit_count(settings, event_type) == 0, f"unexpected {event_type} in the audit"
+
+
+def assert_gate_approved(settings: Settings, execution: dict):
+    """Feature 006: GitHub records exactly one approval, from this gatekeeper operation."""
+    client = GitHubClient(settings.repository, settings.environment, settings.github_token)
+    try:
+        approvals = client.workflow_run_approvals(execution["github_run_id"])
+    finally:
+        client.close()
+    assert [(item["state"], item["comment"]) for item in approvals] == [
+        ("approved", f"gatekeeper operation {execution['id']}"),
+    ], approvals
+    assert execution["gate_approved_at"] is not None
 
 
 def test_live_request_returns_running_and_tracker_finishes(live):
@@ -196,6 +211,7 @@ def test_live_request_returns_running_and_tracker_finishes(live):
         assert final["state"] == "verified_success", final
         assert op.deploy_level() == 4
     assert_clean(settings)
+    assert_gate_approved(settings, final)
 
 
 def test_live_logout_parks_execution_until_confirmed(live):
@@ -213,6 +229,7 @@ def test_live_logout_parks_execution_until_confirmed(live):
         assert final["state"] == "verified_success", final
     assert audit_count(settings, "execution_confirmed") == 1
     assert_clean(settings)
+    assert_gate_approved(settings, final)
 
 
 def test_live_tracking_resumes_after_restart(live):
@@ -226,3 +243,4 @@ def test_live_tracking_resumes_after_restart(live):
         final = op.wait_for(execution["id"], TERMINAL | {"awaiting_confirmation"})
         assert final["state"] == "verified_success", final
     assert_clean(settings)
+    assert_gate_approved(settings, final)

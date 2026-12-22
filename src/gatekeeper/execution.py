@@ -11,6 +11,17 @@ from gatekeeper.storage import DecisionConflict, Storage
 
 STORAGE_FAILURE_AFTER_DISPATCH = "Storage failure after workflow dispatch"
 Clock = Callable[[], int]
+# Run statuses before the job starts. With the training environment (feature 006)
+# the run waits in `waiting` until the gatekeeper approves the deployment.
+PRE_GATE_STATUSES = {"queued", "requested", "pending", "waiting"}
+
+
+def gate_comment(operation_id: int) -> str:
+    return f"gatekeeper operation {operation_id}"
+
+
+def _expected_title(operation_id: int, commit_sha: str) -> str:
+    return f"Training operation {operation_id} commit {commit_sha}"
 
 
 def system_clock() -> int:
@@ -26,6 +37,8 @@ def _validate_workflow_run(
         type(run.get("id")) is not int or run.get("id") != run_id or run.get("event") != "workflow_dispatch"
         or run.get("path") != ".github/workflows/training-deploy.yml"
         or run.get("head_sha") != settings.workflow_sha
+        or settings.workflow_ref is None
+        or run.get("head_branch") != settings.workflow_ref.removeprefix("refs/tags/")
         or type(run.get("run_attempt")) is not int or run.get("run_attempt") != 1
         or not isinstance(repository, dict) or repository.get("full_name") != settings.repository
         or not isinstance(head_repository, dict) or head_repository.get("full_name") != settings.repository
@@ -34,9 +47,7 @@ def _validate_workflow_run(
     # GitHub вычисляет run-name асинхронно: пока run в очереди, display_title
     # может оставаться именем workflow по умолчанию. Привязка к операции
     # гарантируется финальной проверкой завершённого run и артефактом.
-    if run.get("status") == "completed" and run.get("display_title") != (
-        f"Training operation {operation_id} commit {commit_sha}"
-    ):
+    if run.get("status") == "completed" and run.get("display_title") != _expected_title(operation_id, commit_sha):
         raise WorkflowMismatch("Workflow run does not match the approved training context")
 
 
@@ -134,6 +145,13 @@ def advance_workflow(
             return
         state = execution["state"]
         deadline = execution["deadline_at"] if enforce_deadline else None
+        if (
+            state == "running" and execution["gate_approved_at"] is None
+            and deadline is not None and clock() > deadline
+        ):
+            # Nothing ran yet: the gate never approved the run (feature 006, FR-006).
+            _reject_gate(storage, github, execution, "Workflow gate timed out before approval")
+            return
         if _expired(storage, execution_id, deadline, clock, "Workflow result timed out"):
             return
         if state == "running":
@@ -178,22 +196,43 @@ def _complete_running(
     actor: str | None, session_hash: str | None, clock: Clock, deadline: int | None,
 ) -> bool:
     execution_id, run_id, commit_sha = execution["id"], execution["github_run_id"], execution["commit_sha"]
+    gate_approved = execution["gate_approved_at"] is not None
     try:
         run = github.workflow_run(run_id)
+    except GitHubUnavailable:
+        return False  # временный сбой чтения: повторить до срока (FR-005 фичи 004)
+    status = run.get("status")
+    try:
         _validate_workflow_run(run, run_id, execution_id, commit_sha, settings)
     except WorkflowMismatch as exc:
-        _record_post_dispatch_incident(storage, execution_id, "unverifiable", str(exc))
+        if not gate_approved and status in PRE_GATE_STATUSES:
+            _reject_gate(storage, github, execution, str(exc))  # ничего не выполнилось (006, R4)
+        else:
+            _record_post_dispatch_incident(storage, execution_id, "unverifiable", str(exc))
         return False
-    except GitHubUnavailable:
-        return False  # временный сбой чтения: повторить до срока (FR-005)
-    if run.get("status") != "completed":
-        if run.get("status") not in {"queued", "in_progress", "requested", "waiting", "pending"}:
+    if status in PRE_GATE_STATUSES:
+        if status == "waiting":
+            # После первого одобрения сразу перечитать run: job мог уже стартовать.
+            # Повторное одобрение (gate уже записан) цикл не продолжает.
+            return _review_gate(storage, github, settings, execution, run, actor, session_hash, clock) and (
+                not gate_approved
+            )
+        return False
+    if not gate_approved:
+        # Job выполняется или выполнился, а gatekeeper его не одобрял (006, US3).
+        _record_post_dispatch_incident(
+            storage, execution_id, "incident", "Workflow run started without gatekeeper approval",
+        )
+        return False
+    if status != "completed":
+        if status != "in_progress":
             _record_post_dispatch_incident(storage, execution_id, "unverifiable", "Workflow status is invalid")
         return False
     if run.get("conclusion") != "success":
         _record_post_dispatch_incident(storage, execution_id, "failed", "Training workflow did not succeed")
         return False
     try:
+        _verify_gate_approvals(github, settings, run_id, execution_id)
         github.verify_workflow_artifact(run_id, execution_id, commit_sha)
         if _expired(storage, execution_id, deadline, clock, "Workflow verification timed out"):
             return False
@@ -215,6 +254,100 @@ def _complete_running(
     except sqlite3.Error:
         _record_post_dispatch_incident(storage, execution_id, "incident", STORAGE_FAILURE_AFTER_DISPATCH)
         return False
+    return True
+
+
+def _verify_gate_approvals(
+    github: GitHubWorkflowObserver, settings: Settings, run_id: int, execution_id: int,
+) -> None:
+    """The completed run was approved exactly once, by this gatekeeper operation (006, R3)."""
+    approvals = github.workflow_run_approvals(run_id)
+    if len(approvals) != 1:
+        raise GitHubUnavailable("Workflow run approvals do not match the gatekeeper decision")
+    approval = approvals[0]
+    environments = approval.get("environments")
+    if (
+        approval.get("state") != "approved" or approval.get("comment") != gate_comment(execution_id)
+        or not isinstance(environments, list) or len(environments) != 1
+        or not isinstance(environments[0], dict) or environments[0].get("name") != settings.environment
+    ):
+        raise GitHubUnavailable("Workflow run approvals do not match the gatekeeper decision")
+
+
+def _reject_gate(storage: Storage, github: GitHubWorkflowObserver, execution: dict, reason: str) -> None:
+    """Stop the paused run without running it: reject its deployments or cancel it (006, R4).
+
+    A failed GitHub call does not prevent blocking: without the gatekeeper's
+    approval the job never starts.
+    """
+    execution_id, run_id = execution["id"], execution["github_run_id"]
+    rejected = False
+    try:
+        for deployment in github.pending_deployments(run_id):
+            environment = deployment.get("environment")
+            environment_id = environment.get("id") if isinstance(environment, dict) else None
+            if type(environment_id) is int and environment_id > 0 and deployment.get("current_user_can_approve") is True:
+                github.review_pending_deployment(run_id, environment_id, False, gate_comment(execution_id))
+                rejected = True
+        if not rejected:
+            github.cancel_workflow_run(run_id)
+    except GitHubUnavailable:
+        pass
+    try:
+        storage.reject_workflow_gate(execution_id, (reason.strip() or "Workflow gate rejected")[:500])
+    except DecisionConflict:
+        pass
+
+
+def _review_gate(
+    storage: Storage, github: GitHubWorkflowObserver, settings: Settings, execution: dict, run: dict,
+    actor: str | None, session_hash: str | None, clock: Clock,
+) -> bool:
+    """The run waits at the training environment: approve it only if it is this operation (006, US1).
+
+    Returns True when the approval reached GitHub.
+    """
+    execution_id, run_id, commit_sha = execution["id"], execution["github_run_id"], execution["commit_sha"]
+    title = run.get("display_title")
+    if title != _expected_title(execution_id, commit_sha):
+        if title != run.get("name"):  # имя по умолчанию: run-name ещё не вычислен, ждать
+            _reject_gate(storage, github, execution, "Workflow run name does not match the operation")
+        return False
+    try:
+        pending = github.pending_deployments(run_id)
+    except GitHubUnavailable:
+        return False
+    if not pending:
+        return False  # GitHub ещё не зарегистрировал ожидающее развёртывание
+    environment = pending[0].get("environment") if len(pending) == 1 else None
+    environment_id = environment.get("id") if isinstance(environment, dict) else None
+    if (
+        not isinstance(environment, dict) or environment.get("name") != settings.environment
+        or type(environment_id) is not int or environment_id <= 0
+    ):
+        _reject_gate(storage, github, execution, "Workflow run waits for an unexpected deployment")
+        return False
+    if pending[0].get("current_user_can_approve") is not True:
+        _reject_gate(storage, github, execution, "Gatekeeper token cannot approve the training environment")
+        return False
+    try:
+        snapshot = github.observe(commit_sha, settings.required_checks)
+    except GitHubUnavailable:
+        return False  # повторить до срока
+    if not _session_or_park(storage, execution, actor, session_hash, clock):
+        return False
+    try:
+        storage.approve_workflow_gate(execution_id, actor, session_hash, snapshot, now=clock())
+    except AuthorizationDenied as exc:
+        if not _moved_on(storage, execution):
+            _reject_gate(storage, github, execution, str(exc))
+        return False
+    except sqlite3.Error:
+        return False  # ничего не одобрено; повторить в следующем цикле
+    try:
+        github.review_pending_deployment(run_id, environment_id, True, gate_comment(execution_id))
+    except GitHubUnavailable:
+        return False  # следующий шаг проверит всё заново и отправит одобрение повторно
     return True
 
 

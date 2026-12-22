@@ -19,7 +19,7 @@ workflow и артефакта. LLM (Ollama) объясняет решения, 
 LORM, явное одобрение, доказательства, аудит, понижение доверия). Спеки — в
 `specs/001-release-gatekeeper`, `specs/002-react-frontend`,
 `specs/003-llm-agent-actions`, `specs/004-background-workflow-wait`,
-`specs/005-demo-mode`. Команды Spec Kit лежат в `.github/skills/speckit-*`
+`specs/005-demo-mode`, `specs/006-workflow-environment-gate`. Команды Spec Kit лежат в `.github/skills/speckit-*`
 (настроены под Copilot; в Claude их шаги выполнялись вручную).
 
 ## Что сделано (PR 1–4 слиты в `local-execution-authority`, затем она слита в `main`)
@@ -94,7 +94,7 @@ LORM, явное одобрение, доказательства, аудит, �
 
 ## Что проверено
 
-- `pytest`: 253 passed, 6 skipped (пропущены opt-in live-тесты; было 157 до PR 1);
+- `pytest`: 320 passed, 9 skipped (пропущены opt-in live-тесты; было 157 до PR 1);
   `npm run lint` и сборка фронтенда проходят; CI «Tests» зелёный.
 - **Живой GitHub (T040):** методы чтения агента на этом репозитории — список
   коммитов, снимок CI, хвост лога job, список runs. Ранее вживую проверены
@@ -147,6 +147,21 @@ LORM, явное одобрение, доказательства, аудит, �
 понижения (`failed`, `unverifiable`, `incident` → deploy L3). Размещение в облаке
 отклонено: демо идёт с ноутбука. Сценарий проверен в headless Chrome: повышение
 человеком, run «провал» → deploy снова L3, выключенный GitHub → `unknown` и задержка.
+
+### Одобрение run у окружения GitHub (фича 006)
+
+Закрывает бывший принятый риск «неправильный workflow может выполниться до проверки SHA».
+Job `training-deploy.yml` ссылается на защищённое окружение `training` (обязательный
+ревьюер — аккаунт токена, только теги `training-v*`, без обхода администратором). Run ждёт
+в `waiting`; gatekeeper сверяет его (SHA workflow, `head_branch` = тег, run-name, одно
+развёртывание в `training`), перечитывает CI, проверяет одобрение/уровень/сессию, пишет
+`workflow_gate_approved` (колонка `executions.gate_approved_at`) и только затем одобряет в
+GitHub с комментарием `gatekeeper operation N`. Решения пользователя: несовпадение у gate —
+`blocked` без понижения (`workflow_gate_rejected`); один аккаунт для dispatch и одобрения —
+принятое упрощение; старый режим без окружения убран (run без одобрения gatekeeper —
+инцидент). Демо: run на паузе, пульт «Следующий run» с подменой SHA workflow или тега.
+**Требуется:** релиз `training-v2` (immutable) на коммите с новым workflow и обновление
+`GK_WORKFLOW_REF`/`GK_WORKFLOW_SHA`; токену — Deployments: read and write.
 
 Локально у пользователя:
 - Незакоммиченных правок и worktree `gatekeeper-pr4` больше нет (проверено 19.12.2026).
