@@ -112,7 +112,9 @@ def events(settings, event_type):
 
 # --- Foundation (T003) ---------------------------------------------------------------------
 
-NEW_COLUMNS = ("dispatched_at", "deadline_at", "launched_by", "launch_session_hash", "resume_state")
+NEW_COLUMNS = (
+    "dispatched_at", "deadline_at", "launched_by", "launch_session_hash", "resume_state", "gate_approved_at",
+)
 
 
 def test_migration_adds_tracking_columns_to_existing_database(settings):  # noqa: F811
@@ -196,9 +198,25 @@ def test_long_queue_within_deadline_succeeds_without_demotion(tracked):
     assert deploy_level(settings) == 4
 
 
+def test_expired_deadline_before_gate_is_blocked_without_demotion(tracked):
+    # Feature 006: the gatekeeper never approved the run, so nothing ran.
+    client, settings, github, headers, clock = tracked
+    execution = start(client, headers)
+    clock.offset = TIMEOUT + 1
+    client.app.state.workflow_tracker.tick()
+    result = client.get(f"/executions/{execution['id']}").json()
+    assert result["state"] == "blocked"
+    assert "timed out" in result["outcome"]
+    assert deploy_level(settings) == 4
+    assert [review[2] for review in github.reviews] == [False]  # pending deployment rejected
+    assert [row[2] for row in events(settings, "workflow_gate_rejected")] == ["blocked"]
+
+
 def test_expired_deadline_is_unverifiable_and_demotes(tracked):
     client, settings, github, headers, clock = tracked
     execution = start(client, headers)
+    with sqlite3.connect(settings.database) as db:
+        db.execute("UPDATE executions SET gate_approved_at = 1")
     clock.offset = TIMEOUT + 1
     client.app.state.workflow_tracker.tick()
     result = client.get(f"/executions/{execution['id']}").json()
@@ -280,15 +298,18 @@ def test_operator_confirms_and_checks_are_repeated(tracked):
     assert client.post(f"/executions/{execution_id}/confirm", headers=headers).status_code == 409
 
 
-def test_confirmation_after_ci_change_is_an_incident(tracked):
+def test_confirmation_after_ci_change_is_blocked_at_the_gate(tracked):
+    # The session was gone at the environment gate (feature 006): nothing ran yet,
+    # so a CI change found on confirmation rejects the run without demotion.
     client, settings, github, headers, clock = tracked
     execution_id = park(client, settings, github, headers)
     headers = login(client)
     github.change_on = set(range(github.calls + 1, github.calls + 10))
     response = client.post(f"/executions/{execution_id}/confirm", headers=headers)
     assert response.status_code == 200
-    assert response.json()["state"] == "incident"
-    assert deploy_level(settings) == 3
+    assert response.json()["state"] == "blocked"
+    assert [review[2] for review in github.reviews] == [False]
+    assert deploy_level(settings) == 4
     assert db_value(settings, "SELECT deployed_sha FROM sandbox")[0] == BASELINE
 
 
@@ -340,7 +361,7 @@ def test_tracking_resumes_after_restart(restartable):
 def test_deadline_that_passed_while_stopped_is_unverifiable(restartable):
     settings, github, execution_id = restartable
     with sqlite3.connect(settings.database) as db:
-        db.execute("UPDATE executions SET deadline_at = ?", (int(time.time()) - 1,))
+        db.execute("UPDATE executions SET deadline_at = ?, gate_approved_at = 1", (int(time.time()) - 1,))
     with app_client(settings, github) as (client, clock):
         client.app.state.workflow_tracker.tick()
     assert db_value(settings, "SELECT state FROM executions")[0] == "unverifiable"

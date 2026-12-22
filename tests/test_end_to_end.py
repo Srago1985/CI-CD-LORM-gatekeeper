@@ -43,6 +43,10 @@ class WorkflowGitHub(ControlledGitHub):
         self.dispatches = 0
         self.polls = 0
         self.outcome = "success"
+        # Feature 006: the run waits at the training environment until approved.
+        self.approved = False
+        self.reviews = []
+        self.cancelled = []
 
     def verify_immutable_workflow_release(self, tag, workflow_sha):
         assert tag == "training-v1"
@@ -63,22 +67,60 @@ class WorkflowGitHub(ControlledGitHub):
     def workflow_run(self, run_id):
         # Как реальный GitHub: сразу после dispatch run стоит в очереди, а
         # display_title ещё не вычислен из run-name и равен имени workflow.
+        # Затем run ждёт у окружения training, пока gatekeeper его не одобрит;
+        # outcome "no_gate" — старый workflow без окружения: job стартует сам.
         self.polls += 1
-        completed = self.polls > 1
-        if not completed:
+        if self.polls <= 1:
+            status = "queued"
+        elif self.approved or self.outcome == "no_gate":
+            status = "completed"
+        else:
+            status = "waiting"
+        if status == "queued":
             title = "Training deployment simulation"
         elif self.outcome == "wrong_title":
             title = f"Training operation 0 commit {self.commit_sha}"
         else:
             title = f"Training operation {self.operation_id} commit {self.commit_sha}"
+        completed = status == "completed"
         return {
             "id": run_id, "event": "workflow_dispatch", "path": ".github/workflows/training-deploy.yml",
+            "name": "Training deployment simulation",
             "head_sha": "d" * 40 if self.outcome == "wrong_sha" else "c" * 40,
+            "head_branch": "training-v0" if self.outcome == "wrong_ref" else "training-v1",
             "run_attempt": 1, "display_title": title,
             "repository": {"full_name": "example/training"}, "head_repository": {"full_name": "example/training"},
-            "status": "completed" if completed else "queued",
+            "status": status,
             "conclusion": ("failure" if self.outcome == "failed" else "success") if completed else None,
         }
+
+    def pending_deployments(self, run_id):
+        if self.approved or any(review[2] is False for review in self.reviews) or run_id in self.cancelled:
+            return []
+        return [{
+            "environment": {"id": 7, "name": "training"},
+            "current_user_can_approve": self.outcome != "cannot_approve",
+        }]
+
+    def review_pending_deployment(self, run_id, environment_id, approve, comment):
+        assert (run_id, environment_id) == (123, 7)
+        self.reviews.append((run_id, environment_id, approve, comment))
+        if approve:
+            self.approved = True
+
+    def workflow_run_approvals(self, run_id):
+        if self.outcome == "extra_approval":
+            return [
+                {"state": "approved", "comment": "manual", "environments": [{"name": "training"}]},
+            ]
+        return [
+            {"state": "approved" if approve else "rejected", "comment": comment,
+             "environments": [{"name": "training"}]}
+            for _, _, approve, comment in self.reviews
+        ]
+
+    def cancel_workflow_run(self, run_id):
+        self.cancelled.append(run_id)
 
     def verify_workflow_artifact(self, run_id, operation_id, commit_sha):
         assert (run_id, operation_id, commit_sha) == (123, self.operation_id, self.commit_sha)
@@ -340,8 +382,8 @@ def test_workflow_dispatch_requires_baseline(settings):
 
 
 @pytest.mark.parametrize(("outcome", "state"), [
-    ("unknown", "dispatch_unknown"), ("failed", "failed"),
-    ("wrong_sha", "unverifiable"), ("wrong_title", "unverifiable"), ("bad_artifact", "unverifiable"),
+    ("unknown", "dispatch_unknown"), ("failed", "failed"), ("bad_artifact", "unverifiable"),
+    ("extra_approval", "unverifiable"), ("no_gate", "incident"),
 ])
 def test_workflow_failure_never_changes_local_state(workflow_setup, outcome, state):
     client, settings, github, headers = workflow_setup
@@ -357,7 +399,11 @@ def test_workflow_failure_never_changes_local_state(workflow_setup, outcome, sta
         assert db.execute("SELECT current_level FROM capabilities WHERE action = 'deploy'").fetchone()[0] == 3
 
 
-@pytest.mark.parametrize(("changed_at", "state"), [(2, "blocked"), (4, "incident"), (5, "incident")])
+# Observations: 1 reserve, 2 before dispatch, 3 at the environment gate (feature 006),
+# 4 after the run, 5 before the local change, 6 after it.
+@pytest.mark.parametrize(("changed_at", "state"), [
+    (2, "blocked"), (3, "blocked"), (4, "incident"), (5, "incident"), (6, "incident"),
+])
 def test_workflow_deploy_detects_ci_changes_before_and_after_local_action(workflow_setup, changed_at, state):
     client, settings, github, headers = workflow_setup
     promote(client, settings, headers, "deploy")
@@ -368,8 +414,10 @@ def test_workflow_deploy_detects_ci_changes_before_and_after_local_action(workfl
     assert response.status_code == 200
     assert response.json()["state"] == state
     with sqlite3.connect(settings.database) as db:
-        expected = TARGET if changed_at == 5 else BASELINE
+        expected = TARGET if changed_at == 6 else BASELINE
         assert db.execute("SELECT deployed_sha FROM sandbox").fetchone()[0] == expected
+        level = db.execute("SELECT current_level FROM capabilities WHERE action = 'deploy'").fetchone()[0]
+        assert level == (4 if state == "blocked" else 3)
 
 
 def reject_audit(settings, *events):

@@ -242,3 +242,65 @@ def test_duplicate_runs_newest_incomplete_is_not_replaced_by_older_success():
     observation = duplicate_run_client("in_progress").observe(SHA, REQUIRED).observations[0]
     assert observation.status == "unknown"
     assert observation.run_id == 202
+
+
+# --- Feature 006: environment gate ------------------------------------------------------------
+
+def gate_client(responses):
+    seen = []
+
+    def handle(request):
+        seen.append((request.method, request.url.path, request.content))
+        return responses.get((request.method, request.url.path.rsplit("/", 1)[-1]), httpx.Response(404))
+
+    client = GitHubClient("example/training", "training", "token", http=httpx.Client(transport=httpx.MockTransport(handle)))
+    return client, seen
+
+
+def test_gate_reads_pending_deployments_and_approvals():
+    pending = [{"environment": {"id": 7, "name": "training"}, "current_user_can_approve": True}]
+    approvals = [{"state": "approved", "comment": "gatekeeper operation 1", "environments": [{"name": "training"}]}]
+    client, seen = gate_client({
+        ("GET", "pending_deployments"): httpx.Response(200, json=pending),
+        ("GET", "approvals"): httpx.Response(200, json=approvals),
+    })
+    assert client.pending_deployments(123) == pending
+    assert client.workflow_run_approvals(123) == approvals
+    assert [path for _, path, _ in seen] == [
+        "/repos/example/training/actions/runs/123/pending_deployments",
+        "/repos/example/training/actions/runs/123/approvals",
+    ]
+
+
+@pytest.mark.parametrize("response", [httpx.Response(503), httpx.Response(200, json={"not": "a list"})])
+def test_gate_read_failures_are_unavailable(response):
+    client, _ = gate_client({("GET", "pending_deployments"): response})
+    with pytest.raises(GitHubUnavailable):
+        client.pending_deployments(123)
+
+
+@pytest.mark.parametrize(("approve", "state"), [(True, "approved"), (False, "rejected")])
+def test_gate_review_posts_one_environment(approve, state):
+    client, seen = gate_client({("POST", "pending_deployments"): httpx.Response(200, json=[])})
+    client.review_pending_deployment(123, 7, approve, "gatekeeper operation 1")
+    method, path, body = seen[0]
+    assert (method, path) == ("POST", "/repos/example/training/actions/runs/123/pending_deployments")
+    assert httpx.Response(200, content=body).json() == {
+        "environment_ids": [7], "state": state, "comment": "gatekeeper operation 1",
+    }
+
+
+def test_gate_review_and_cancel_failures_are_unavailable():
+    client, _ = gate_client({})
+    with pytest.raises(GitHubUnavailable):
+        client.review_pending_deployment(123, 7, True, "gatekeeper operation 1")
+    with pytest.raises(GitHubUnavailable):
+        client.cancel_workflow_run(123)
+    with pytest.raises(ValueError):
+        client.review_pending_deployment(123, 0, True, "gatekeeper operation 1")
+
+
+def test_cancel_posts_to_the_run():
+    client, seen = gate_client({("POST", "cancel"): httpx.Response(202)})
+    client.cancel_workflow_run(123)
+    assert seen[0][:2] == ("POST", "/repos/example/training/actions/runs/123/cancel")

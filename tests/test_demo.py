@@ -99,6 +99,15 @@ def finish(client, execution_id):
     return client.get(f"/executions/{execution_id}").json()
 
 
+def pass_gate(client, headers, clock, execution):
+    """Feature 006: the run waits at the environment, the gatekeeper approves it."""
+    clock.now += 3
+    assert finish(client, execution["id"])["state"] == "running"
+    run = client.get("/demo/state").json()["runs"][0]
+    assert run["approved"] is True
+    return run
+
+
 def panel(client, headers, path, body):
     response = client.post(path, headers=headers, json=body)
     assert response.status_code == 200, response.text
@@ -173,9 +182,11 @@ def test_successful_workflow_deploy(demo):
     execution = start_workflow(client, headers, approve(client, headers))
     assert execution["state"] == "running"
     run_id = execution["github_run_id"]
+    pass_gate(client, headers, clock, execution)
     panel(client, headers, f"/demo/runs/{run_id}/complete", {"outcome": "success"})
     assert finish(client, execution["id"])["state"] == "verified_success"
     assert deploy_level(database) == 4
+    assert world.approvals(run_id)[0]["comment"] == f"gatekeeper operation {execution['id']}"
 
 
 @pytest.mark.parametrize(("outcome", "state"), [("failure", "failed"), ("bad_artifact", "unverifiable")])
@@ -184,6 +195,7 @@ def test_failed_run_demotes_deploy(demo, outcome, state):
     promote_deploy(client, headers, database)
     manual_runs(client, headers)
     execution = start_workflow(client, headers, approve(client, headers))
+    pass_gate(client, headers, clock, execution)
     panel(client, headers, f"/demo/runs/{execution['github_run_id']}/complete", {"outcome": outcome})
     assert finish(client, execution["id"])["state"] == state
     assert deploy_level(database) == 3
@@ -196,10 +208,43 @@ def test_ci_rerun_during_run_is_incident_and_demotes(demo):
     promote_deploy(client, headers, database)
     manual_runs(client, headers)
     execution = start_workflow(client, headers, approve(client, headers))
+    pass_gate(client, headers, clock, execution)
     panel(client, headers, "/demo/commits/release-2/rerun", {"result": "success"})
     panel(client, headers, f"/demo/runs/{execution['github_run_id']}/complete", {"outcome": "success"})
     assert finish(client, execution["id"])["state"] == "incident"
     assert deploy_level(database) == 3
+
+
+def test_ci_rerun_before_the_gate_rejects_the_run_without_demotion(demo):
+    client, headers, world, clock, database = demo
+    promote_deploy(client, headers, database)
+    manual_runs(client, headers)
+    execution = start_workflow(client, headers, approve(client, headers))
+    panel(client, headers, "/demo/commits/release-2/rerun", {"result": "success"})
+    clock.now += 3
+    result = finish(client, execution["id"])
+    assert result["state"] == "blocked"
+    assert deploy_level(database) == 4
+    run = client.get("/demo/state").json()["runs"][0]
+    assert (run["status"], run["outcome"], run["approved"]) == ("completed", "rejected", False)
+
+
+@pytest.mark.parametrize("tamper", ["workflow_sha", "ref"])
+def test_tampered_run_is_rejected_at_the_gate(demo, tamper):
+    client, headers, world, clock, database = demo
+    promote_deploy(client, headers, database)
+    panel(client, headers, "/demo/workflow", {
+        "auto_complete_seconds": 0, "default_outcome": "success", "next_tamper": tamper,
+    })
+    execution = start_workflow(client, headers, approve(client, headers))
+    assert client.get("/demo/state").json()["next_tamper"] == "none"  # only the next run is tampered
+    clock.now += 3
+    assert finish(client, execution["id"])["state"] == "blocked"
+    assert deploy_level(database) == 4
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT deployed_sha FROM sandbox").fetchone()[0] == RELEASE_1
+    # The mismatch is visible while the run is still queued, so the gatekeeper cancels it.
+    assert client.get("/demo/state").json()["runs"][0]["outcome"] == "cancelled"
 
 
 def test_ci_rerun_before_execution_is_refused_without_demotion(demo):
@@ -265,6 +310,7 @@ def test_run_waits_while_github_is_unavailable(demo):
     promote_deploy(client, headers, database)
     manual_runs(client, headers)
     execution = start_workflow(client, headers, approve(client, headers))
+    pass_gate(client, headers, clock, execution)
     panel(client, headers, f"/demo/runs/{execution['github_run_id']}/complete", {"outcome": "success"})
     panel(client, headers, "/demo/github", {"available": False})
     for _ in range(3):
@@ -281,6 +327,7 @@ def test_auto_complete_after_configured_seconds(demo):
     promote_deploy(client, headers, database)
     panel(client, headers, "/demo/workflow", {"auto_complete_seconds": 10, "default_outcome": "success"})
     execution = start_workflow(client, headers, approve(client, headers))
+    pass_gate(client, headers, clock, execution)  # the timer starts at the gatekeeper's approval
     clock.now += 3
     assert finish(client, execution["id"])["state"] == "running"
     assert client.get("/demo/state").json()["runs"][0]["status"] == "in_progress"
@@ -298,6 +345,9 @@ def test_complete_run_errors(demo):
     manual_runs(client, headers)
     execution = start_workflow(client, headers, approve(client, headers))
     run_id = execution["github_run_id"]
+    response = client.post(f"/demo/runs/{run_id}/complete", headers=headers, json={"outcome": "success"})
+    assert response.status_code == 409 and "gatekeeper" in response.json()["detail"]
+    pass_gate(client, headers, clock, execution)
     panel(client, headers, f"/demo/runs/{run_id}/complete", {"outcome": "failure"})
     response = client.post(f"/demo/runs/{run_id}/complete", headers=headers, json={"outcome": "success"})
     assert response.status_code == 409

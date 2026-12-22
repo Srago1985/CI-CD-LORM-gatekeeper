@@ -18,6 +18,8 @@ permissions: {}
 
 jobs:
   simulate:
+    # Feature 006: the job waits for the gatekeeper to approve the deployment.
+    environment: training
     runs-on: ubuntu-latest
     steps:
       - name: Validate input and prepare result

@@ -5,7 +5,7 @@ import {
 } from '../api'
 import { useSession } from '../hooks/useSession'
 import { useUiContext } from '../hooks/useUiContext'
-import type { DemoCommit, DemoOutcome, DemoState } from '../types'
+import type { DemoCommit, DemoOutcome, DemoRunOutcome, DemoState, DemoTamper } from '../types'
 
 // Feature 005: control panel of the simulated outside world (demo mode only).
 const POLL_MS = 2000
@@ -16,8 +16,22 @@ const OUTCOME_LABELS: Record<DemoOutcome, string> = {
   bad_artifact: 'подменённый артефакт',
 }
 
+const RUN_OUTCOME_LABELS: Record<DemoRunOutcome, string> = {
+  ...OUTCOME_LABELS,
+  rejected: 'отклонён gatekeeper, job не выполнялся',
+  cancelled: 'отменён gatekeeper, job не выполнялся',
+}
+
+// Feature 006: the next run can be tampered with to show the environment gate.
+const TAMPER_LABELS: Record<DemoTamper, string> = {
+  none: 'без подмены',
+  workflow_sha: 'чужой SHA workflow',
+  ref: 'другой тег',
+}
+
 const RUN_STATUS_LABELS: Record<string, string> = {
   queued: 'в очереди',
+  waiting: 'на паузе у окружения training',
   in_progress: 'выполняется',
   completed: 'завершён',
 }
@@ -155,10 +169,12 @@ export function DemoView() {
             <select
               value={state.auto_complete_seconds}
               disabled={busy}
-              onChange={(e) => act(() => setDemoWorkflow(Number(e.target.value), state.default_outcome))}
+              onChange={(e) => act(() => setDemoWorkflow(Number(e.target.value), state.default_outcome, state.next_tamper))}
             >
               <option value={0}>выключено (завершать вручную)</option>
-              {[5, 10, 30, 60].map((seconds) => <option key={seconds} value={seconds}>через {seconds} с</option>)}
+              {[5, 10, 30, 60].map((seconds) => (
+                <option key={seconds} value={seconds}>через {seconds} с после одобрения</option>
+              ))}
             </select>
           </label>
           <label>
@@ -166,14 +182,32 @@ export function DemoView() {
             <select
               value={state.default_outcome}
               disabled={busy}
-              onChange={(e) => act(() => setDemoWorkflow(state.auto_complete_seconds, e.target.value as DemoOutcome))}
+              onChange={(e) => act(() => setDemoWorkflow(state.auto_complete_seconds, e.target.value as DemoOutcome, state.next_tamper))}
             >
               {(Object.keys(OUTCOME_LABELS) as DemoOutcome[]).map((outcome) => (
                 <option key={outcome} value={outcome}>{OUTCOME_LABELS[outcome]}</option>
               ))}
             </select>
           </label>
+          <label>
+            Следующий run{' '}
+            <select
+              value={state.next_tamper}
+              disabled={busy}
+              onChange={(e) => act(() => setDemoWorkflow(
+                state.auto_complete_seconds, state.default_outcome, e.target.value as DemoTamper,
+              ))}
+            >
+              {(Object.keys(TAMPER_LABELS) as DemoTamper[]).map((tamper) => (
+                <option key={tamper} value={tamper}>{TAMPER_LABELS[tamper]}</option>
+              ))}
+            </select>
+          </label>
         </div>
+        <p className="help">
+          Run ждёт у окружения training, пока gatekeeper не сверит его с операцией и не одобрит. Подменённый run
+          gatekeeper отклоняет: job не выполняется, уровень не понижается.
+        </p>
         {state.runs.length === 0 ? (
           <p className="help">Запусков пока нет: выполните одобренный деплой в режиме «С учебным GitHub workflow».</p>
         ) : (
@@ -189,10 +223,15 @@ export function DemoView() {
                   <td>{commitName(run.commit_sha)}</td>
                   <td>
                     {RUN_STATUS_LABELS[run.status] ?? run.status}
-                    {run.outcome ? `: ${OUTCOME_LABELS[run.outcome]}` : ` (${run.age_seconds} с)`}
+                    {run.outcome ? `: ${RUN_OUTCOME_LABELS[run.outcome]}` : ` (${run.age_seconds} с)`}
+                    {run.approved && run.status !== 'completed' ? ' — одобрен gatekeeper' : ''}
+                    {run.tamper !== 'none' ? ` — подменён: ${TAMPER_LABELS[run.tamper]}` : ''}
                   </td>
                   <td>
-                    {run.status !== 'completed' && (
+                    {run.status !== 'completed' && !run.approved && (
+                      <span className="help">ждёт одобрения gatekeeper</span>
+                    )}
+                    {run.status !== 'completed' && run.approved && (
                       <div className="btn-group">
                         {(Object.keys(OUTCOME_LABELS) as DemoOutcome[]).map((outcome) => (
                           <button

@@ -157,6 +157,7 @@ export interface Execution {
   deadline_at: number | null
   launched_by: string | null
   resume_state: string | null
+  gate_approved_at?: number | null
   timestamp: string
   recommendation_id: number
   action: string
@@ -179,6 +180,9 @@ export interface SandboxInit {
 
 // Feature 005: simulated outside world in demo mode.
 export type DemoOutcome = 'success' | 'failure' | 'bad_artifact'
+// Feature 006: outcomes set by the gatekeeper at the environment gate, and run tampering.
+export type DemoRunOutcome = DemoOutcome | 'rejected' | 'cancelled'
+export type DemoTamper = 'none' | 'workflow_sha' | 'ref'
 
 export interface DemoCommit {
   name: string
@@ -193,15 +197,18 @@ export interface DemoRun {
   run_id: number
   operation_id: number
   commit_sha: string
-  status: 'queued' | 'in_progress' | 'completed'
-  outcome: DemoOutcome | null
+  status: 'queued' | 'waiting' | 'in_progress' | 'completed'
+  outcome: DemoRunOutcome | null
   age_seconds: number
+  approved: boolean
+  tamper: DemoTamper
 }
 
 export interface DemoState {
   github_available: boolean
   auto_complete_seconds: number
   default_outcome: DemoOutcome
+  next_tamper: DemoTamper
   commits: DemoCommit[]
   runs: DemoRun[]
   log: { at: string; text: string }[]
