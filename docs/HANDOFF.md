@@ -1,8 +1,7 @@
-# Передача контекста: состояние проекта на 19.12.2026
+# Передача контекста: состояние проекта на 23.12.2026
 
-Этот файл — резюме работы, сделанной в облачных сессиях Claude (проект
-«CI CD LORM Gatekeeper»), чтобы продолжить в Claude Code в VS Code без
-переноса истории чатов. Основная ветка — `main` (до 19.12.2026 работа шла в `local-execution-authority`).
+Этот файл — резюме работы (сначала в облачных сессиях Claude, с 19.12.2026 — в
+Claude Code в VS Code), чтобы продолжить без переноса истории чатов. Основная ветка — `main` (до 19.12.2026 работа шла в `local-execution-authority`).
 
 ## Что это за проект
 
@@ -22,7 +21,7 @@ LORM, явное одобрение, доказательства, аудит, �
 `specs/005-demo-mode`, `specs/006-workflow-environment-gate`. Команды Spec Kit лежат в `.github/skills/speckit-*`
 (настроены под Copilot; в Claude их шаги выполнялись вручную).
 
-## Что сделано (PR 1–4 слиты в `local-execution-authority`, затем она слита в `main`)
+## Что сделано (PR 1–4 слиты в `local-execution-authority`, затем она слита в `main`; PR 6–16 — сразу в `main`)
 
 | PR | Что | Итог |
 |----|-----|------|
@@ -30,6 +29,16 @@ LORM, явное одобрение, доказательства, аудит, �
 | [#2](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/2) | Дубли запусков CI | `push` только для `main` и `local-execution-authority`, остальное через `pull_request`; `concurrency` по SHA с `cancel-in-progress`; `_check_run` сортирует по `(created_at, id)` и берёт самый новый запуск, незавершённый новый по-прежнему даёт задержку |
 | [#3](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/3) | Сбои после dispatch | после `begin_dispatch` любой сбой в `execute_workflow` (`sqlite3.Error`, `AuthorizationDenied`, `DecisionConflict`) пишет инцидент и понижает deploy до L3, а не оставляет операцию в `dispatching`/`running`; если не записать даже инцидент — 503 и ручная проверка |
 | [#4](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/4) | Фича 003: LLM-агент (T001–T041) + доработки по слайдам LORM | см. ниже |
+| [#5](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/5) | HANDOFF + CLAUDE.md | этот файл и правила для Claude Code |
+| [#6](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/6) | `main` — основная ветка | merge `--allow-unrelated-histories`, `ref-test.yml` удалён |
+| [#7](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/7) | CI только на push в `main` | старая рабочая ветка убрана из триггера |
+| [#8](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/8) | Фича 004: фоновое ожидание workflow | см. «Что осталось», п. 3 |
+| [#9](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/9), [#10](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/10) | Opt-in live-тест `tests/test_workflow_live.py` | три сценария на реальном GitHub; упомянут в CLAUDE.md |
+| [#11](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/11) | Actions на Node.js 24 в `ci.yml` | checkout v7.0.1, setup-python v7.1.0 (закреплены по SHA) |
+| [#12](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/12) | Фича 005: демо-режим + `docs/DEMO.md` + раздел README «Почему ни одна возможность не выше L4» | см. ниже |
+| [#13](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/13) | Предупреждение на странице рекомендации | возможность ниже L4 или одобрение устарело после повышения |
+| [#14](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/14), [#15](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/15) | Фича 006: одобрение run у окружения `training` + два бага из живого прогона | см. ниже |
+| [#16](https://github.com/Srago1985/CI-CD-LORM-gatekeeper/pull/16) | Подпись на странице «Уровни» | `downgraded_at` — начало истории для повышения, а не «последнее понижение» |
 
 ### Фича 003: LLM-агент
 
@@ -91,11 +100,23 @@ LORM, явное одобрение, доказательства, аудит, �
   диагноза задача `failed` с причиной; модель видит полный список ошибок по
   полям; в промпте пример правильного вызова; откат предлагается, даже если
   черновик не удался; live-тест требует готовый диагноз.
+- Статус (`statuses`) блокировался перезапуском любого постороннего workflow;
+  теперь его блокируют только runs workflow из `workflow_id` проверки.
+- Живой прогон 006 (T013): подтверждение у gate зацикливалось в
+  `awaiting_confirmation` (трекер брал сессию запустившего, а не подтвердившего), и
+  gatekeeper отменял run, который сам только что одобрил: GitHub ещё секунду
+  держит его в `waiting`, а повторно одобрить уже нельзя (PR 15, с тестами).
+- Страница «Уровни» показывала «последнее понижение» после установки начального
+  состояния, хотя понижения не было (PR 16, только подпись).
 
 ## Что проверено
 
 - `pytest`: 323 passed, 9 skipped (пропущены opt-in live-тесты; было 157 до PR 1);
-  `npm run lint` и сборка фронтенда проходят; CI «Tests» зелёный.
+  `npm run lint` и сборка фронтенда проходят; CI «Tests» на `main` зелёный (`d7e9d33`).
+- **Живой workflow с gate (T013, 22.12.2026):** `tests/test_workflow_live.py` на
+  `training-v2` — 3 passed (обычный запуск, выход оператора и подтверждение,
+  перезапуск приложения); у каждого run в GitHub ровно одно одобрение
+  `gatekeeper operation N`.
 - **Живой GitHub (T040):** методы чтения агента на этом репозитории — список
   коммитов, снимок CI, хвост лога job, список runs. Ранее вживую проверены
   dispatch, immutable release и артефакт (`verified_success`).
@@ -104,12 +125,31 @@ LORM, явное одобрение, доказательства, аудит, �
   вызов. Диагноз: категория `code`, уверенность «средняя», цитата
   `AssertionError: expected 2 but got 3` найдена кодом в логе → `verified: True`.
   Ни одобрений, ни операций агент не создал. `2 passed` за ~4 мин.
+- Живой Ollama повторно прогнан 20.12.2026 после фич 004–005: `2 passed`.
+- **Браузер (headless Chrome):** интерфейс 004 (статус, срок, «Подтвердить
+  применение», подписи журнала); демо 005 (повышение, провал → L3, выключенный
+  GitHub); демо 006 (пауза и одобрение gatekeeper, подмена SHA → `blocked`, L4
+  сохраняется, «Следующий run» сбрасывается); предупреждение об уровне (PR 13) и
+  подпись «Уровни» (PR 16).
 - Страница «Агент» открывалась в браузере с имитацией GitHub и модели. Новые
-  поля уверенности и альтернатив в браузере **не** смотрели (только сборка и типы).
+  поля уверенности и альтернатив в браузере **не** смотрели (только сборка и типы);
+  предупреждение об уровне для отката — тоже.
 
 ## Что осталось / открыто
 
-Из первого ревью кода не сделано:
+Обязательных открытых задач нет. По желанию:
+- Блок «не видно» в рекомендации (слайд 11): явно перечислять, чего gatekeeper не
+  наблюдает (здоровье сервиса, гонка между чтением и действием).
+- Причины блокировок и инцидентов приходят из кода на английском (например,
+  «Workflow run does not match the approved training context»).
+- `training-deploy.yml` использует `actions/upload-artifact` на Node.js 20
+  (предупреждение в run). Обновление меняет хеш workflow: нужен новый релиз
+  `training-v3` и новые `GK_WORKFLOW_REF`/`GK_WORKFLOW_SHA`.
+- Релиз `training-v1` устарел (хеш workflow без окружения), gatekeeper его не примет.
+- В демо пауза run у окружения длится ~2 с: на пульте её видно только по строке
+  «Gatekeeper одобрил run …» в блоке «Что происходило во внешнем мире».
+
+История закрытых пунктов первого ревью кода:
 1. ~~**Ветки.**~~ Решено: `main` — основная; в неё слита `local-execution-authority`
    (merge с `--allow-unrelated-histories`, история обеих сохранена, `training-deploy.yml`
    совпадал побайтово), `ref-test.yml` удалён. Тег и ветка `gk-ref-identity-test-v1`
@@ -169,6 +209,9 @@ GitHub с комментарием `gatekeeper operation N`. Решения по
 
 Локально у пользователя:
 - Незакоммиченных правок и worktree `gatekeeper-pr4` больше нет (проверено 19.12.2026).
+- Windows держит зарезервированные диапазоны портов (сейчас 8628–8727 и 8731–8830,
+  `netsh interface ipv4 show excludedportrange protocol=tcp`): демо на таком порту не
+  стартует с `WinError 10013`. Порт 8000 свободен; для второго экземпляра брать, например, 18765.
 
 ## Как запускать на Windows (PowerShell, из корня репозитория)
 
@@ -194,11 +237,25 @@ $env:GK_LLM_MODEL = 'qwen2.5:7b'
 .\.venv\Scripts\python.exe -m pytest -q -s tests\test_ollama_live.py
 ```
 
-Живые тесты GitHub (`tests/test_github_live.py`): `GK_LIVE_GITHUB_TEST=true`
-(read-only) и отдельно `GK_LIVE_GITHUB_DISPATCH=true` (реальный запуск
-`training-deploy.yml`); нужны `GK_REPOSITORY`, `GK_GITHUB_TOKEN`,
+Живые тесты GitHub (`tests/test_github_live.py`, `tests/test_workflow_live.py`):
+`GK_LIVE_GITHUB_TEST=true` (read-only) и отдельно `GK_LIVE_GITHUB_DISPATCH=true`
+(реальный запуск `training-deploy.yml`); нужны `GK_REPOSITORY`, `GK_GITHUB_TOKEN`,
 `GK_WORKFLOW_REF`, `GK_WORKFLOW_SHA`, `GK_REQUIRED_CHECKS`; `GK_ENVIRONMENT`
-только `training`.
+только `training`. Значения, с которыми прошёл прогон 22.12.2026:
+
+```powershell
+$env:GK_LIVE_GITHUB_TEST = 'true'
+$env:GK_LIVE_GITHUB_DISPATCH = 'true'
+$env:GK_REPOSITORY = 'Srago1985/CI-CD-LORM-gatekeeper'
+$env:GK_GITHUB_TOKEN = (gh auth token)   # токену нужно право Deployments: read and write
+$env:GK_WORKFLOW_REF = 'refs/tags/training-v2'
+$env:GK_WORKFLOW_SHA = '069b24faefdb95c3683670629fcb9452d5d8807d'
+$env:GK_REQUIRED_CHECKS = '[{"name":"test","kind":"check_run","source_id":15368}]'
+.\.venv\Scripts\python.exe -m pytest -v tests\test_workflow_live.py
+```
+
+Демо: `.\.venv\Scripts\python.exe -m gatekeeper.demo` (вход `demo` / `demo-password`,
+`--port` для другого порта), сценарий защиты — `docs/DEMO.md`.
 
 Запуск приложения и переменные окружения — в README («Установка и проверка»,
 «LLM-агент»). Агент: `GK_AGENT_ENABLED=true`, `GK_LLM_MODEL=qwen2.5:7b`,
