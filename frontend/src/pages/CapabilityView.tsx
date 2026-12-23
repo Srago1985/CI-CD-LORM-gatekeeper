@@ -140,11 +140,15 @@ export function CapabilityView() {
                 L{cap.current_level}
               </span>
               , версия {cap.version}
-              {cap.downgraded_at && `, последнее понижение: ${cap.downgraded_at}`}
+              {cap.downgraded_at && `, история для повышения считается с ${cap.downgraded_at}`}
             </li>
           ))}
         </ul>
         <p className="help">{thresholdInfo}</p>
+        <p className="help">
+          Отсчёт истории начинается заново при понижении, установке начального состояния симулятора и смене
+          обязательных проверок или порогов повышения; рекомендации до этого момента не засчитываются.
+        </p>
         <p><Link to="/audit/view">Изучить журнал рекомендаций и инцидентов</Link></p>
       </section>
 
